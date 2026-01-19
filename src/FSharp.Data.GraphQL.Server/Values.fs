@@ -93,6 +93,30 @@ let inline tryConvertAst schema ast =
 
     convert true schema ast
 
+
+type LazyValue<'V> =
+    | Constructor of (unit -> 'V)
+    | Evaluated of 'V
+
+type LazyDictionary<'K,'V when 'K : equality>() =
+    let dict = Collections.Concurrent.ConcurrentDictionary<'K,LazyValue<'V>>()
+
+    member _.Populate(key: 'K, valueFactory: unit -> 'V) : unit =
+        dict.TryAdd(key, Constructor valueFactory) |> ignore
+
+    member _.Item(key: 'K) : 'V =
+        match dict.TryGetValue key with
+        | true, Evaluated value -> value
+        | true, Constructor factory ->
+            let value = factory ()
+            dict[key] <- Evaluated value
+            value
+        | false, _ ->
+            raise (KeyNotFoundException ())
+
+let compileByTypeCache = LazyDictionary<InputDef, ExecuteInput>()
+
+
 let rec internal compileByType
     (inputObjectPath : FieldPath)
     (inputSource : InputSource)
@@ -103,6 +127,141 @@ let rec internal compileByType
 
     | Scalar scalarDef -> variableOrElse (InlineConstant >> scalarDef.CoerceInput)
     | InputCustom customDef -> fun inputContext value variables -> customDef.CoerceInput inputContext (InlineConstant value) variables
+
+    //| InputObject objDef when typeof<IDictionary<string,obj>>.IsAssignableFrom(objDef.Type)
+    | InputObject objDef when typeof<Dynamic.ExpandoObject>.IsAssignableFrom(objDef.Type) ->
+
+        compileByTypeCache.Populate(objDef, (fun () ->
+            let typedFields =
+                objDef.Fields
+                |> Array.map (fun fld ->
+                    let executeInput = compileByType (box fld.Name :: inputObjectPath) inputSource (fld.TypeDef, fld.TypeDef) getInputContext
+                    fld.ExecuteInput <- executeInput
+                    KeyValuePair(fld.Name, fld)
+                )
+                |> Collections.Frozen.FrozenDictionary.ToFrozenDictionary
+
+            // Helper for populating fields from untyped input values
+            let rec getRawInputValue (variables:Variables) (value:InputValue)  =
+                match value with
+                | NullValue -> ValueNone
+                | StringValue s -> ValueSome (box s)
+                | IntValue i -> ValueSome (box i)
+                | FloatValue f -> ValueSome (box f)
+                | BooleanValue b -> ValueSome (box b)
+                | EnumValue e -> ValueSome (box e)
+                | ListValue lst -> ValueSome (box (lst |> Seq.map (fun el ->
+                    match getRawInputValue variables el with
+                    | ValueNone -> null
+                    | ValueSome v -> v
+                )))
+                | ObjectValue o ->
+                    let dict = Dynamic.ExpandoObject() :> IDictionary<string, obj>
+                    for KeyValue (key, prop) in o do
+                        match getRawInputValue variables prop with
+                        | ValueNone -> ()
+                        | ValueSome v -> dict[key] <- v
+                    ValueSome (box dict)
+                | VariableName varName -> ValueSome (variables[varName])
+
+            // Populate dictionary from parsed ObjectValue (Map<string, InputValue>)
+            let populateFromTypedInputObj (props: Map<string, InputValue>) (variables:Variables) = result {
+                let expando = Activator.CreateInstance(objDef.Type) //:?> Dynamic.ExpandoObject
+                let dict = expando :?> IDictionary<string, obj>
+                for KeyValue (key, prop) in props do
+                    match typedFields.TryGetValue key with
+                    | true, fieldDef ->
+                        eprintf "Coercing typed/typed field '%s' execInput=%s of input object '%s'\n" key (if isNull (box fieldDef.ExecuteInput) then "null" else "fn") objDef.Name
+                        let! value =
+                            if isNull (box fieldDef.ExecuteInput) then
+                                match getRawInputValue variables prop with
+                                | ValueNone -> Ok null
+                                | ValueSome v -> Ok v
+                            else
+                                fieldDef.ExecuteInput getInputContext prop variables
+
+                        if fieldDef.IsSkippable then // wrap into Option<t> if needed
+                            let value' =
+                                match value with
+                                | null -> None
+                                | v -> Some (normalizeOptional fieldDef.TypeDef.Type v)
+                            dict[key] <- box value'
+                        else
+                            dict[key] <- normalizeOptional fieldDef.TypeDef.Type value
+
+                        eprintfn "-> %A" dict[key]
+                    | false, _ ->
+                        // we got an extra field that is not defined in the input object type definition, but is present in the input
+                        eprintf "Coercing typed/untyped field '%s' of input object '%s'\n" key objDef.Name
+                        match prop |> getRawInputValue variables with
+                        | ValueNone -> ()
+                        | ValueSome v -> dict[key] <- v
+                return expando
+            }
+(*
+            // Populate dictionary from variable value (untyped object)
+            let populateFromUntypedInputObj (props: IReadOnlyDictionary<string, obj>) (variables:Variables) = result {
+                let o = Activator.CreateInstance(objDef.Type)
+                let dict = o :?> IDictionary<string, obj>
+                for KeyValue (key, value) in props do
+                    eprintf "Coercing untyped/untyped field '%s' of input object '%s'\n" key objDef.Name
+                    match typedFields.TryGetValue key with
+                    | true, fieldDef ->
+                        let inputValue = InputValue.OfObject value
+                        let! coerced =
+                            fieldDef.ExecuteInput getInputContext inputValue variables
+                        dict[key] <- normalizeOptional fieldDef.TypeDef.Type coerced
+                    | false, _ -> dict[key] <- value
+                return o
+            }
+*)
+            // return function: executeInput
+            fun _ctxGetter value variables ->
+                try
+                    match value with
+                    | ObjectValue props -> populateFromTypedInputObj props variables
+                    | VariableName variableName ->
+                        match variables.TryGetValue variableName with
+                        | true, found ->
+                            match found with
+                            | :? IReadOnlyDictionary<string, obj> as objectFields ->
+                                //populateFromUntypedInputObj objectFields variables
+                                let path = String.Join (".", box objDef.Name :: inputObjectPath |> List.rev |> List.map _.ToString())
+                                failwithf "TODO: populateFromUntypedInputObj is not implemented for ExpandoObject at %s" path
+                            | null -> Ok null
+                            | _ ->
+                                Debugger.Break ()
+                                Error [
+                                    { new IGQLError with
+                                        member _.Message = $"A variable '${variableName}' is not an object"
+                                    }
+                                ]
+                        | false, _ -> Ok null
+                    | NullValue -> populateFromTypedInputObj Map.empty variables
+                    | IntValue _ | FloatValue _ | BooleanValue _ | StringValue _ | EnumValue _ | ListValue _ ->
+                        Error [
+                            { new IGQLError with
+                                member _.Message = $"Input object expected, but got scalar value"
+                            }
+                        ]
+                with ex ->
+                    let objPath = String.Join (".", box objDef.Name :: inputObjectPath |> List.rev |> List.map _.ToString())
+                    eprintfn $"Error while coercing input object '%s{objPath}': %s{ex.Message}"
+                    eprintfn $"%O{ex.StackTrace}"
+                    Error [
+                        { new IGQLError with
+                            member _.Message = $"Error while coercing input object '%s{objPath}': %s{ex.Message}"
+                        }
+                    ]
+        ))
+
+        let executeInputProxy getInputContext value variables =
+            let executeInputFn = compileByTypeCache[objDef]
+            executeInputFn getInputContext value variables
+
+        objDef.ExecuteInput <- executeInputProxy
+        executeInputProxy
+
     | InputObject objDef ->
         let objType = objDef.Type
         let ctor = ReflectionHelper.matchConstructor objType (objDef.Fields |> Array.map _.Name)
