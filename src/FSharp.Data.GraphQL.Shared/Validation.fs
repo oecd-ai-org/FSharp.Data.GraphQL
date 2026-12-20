@@ -1518,7 +1518,7 @@ module Ast =
         for variable in variables do
             if
                 names.Add variable.VariableName
-                && not (checkVariableDefault schemaInfo [] variable.VariableName variable).IsSuccess
+                && not (ErrorLimit.passes (fun () -> checkVariableDefault schemaInfo [] variable.VariableName variable))
             then
                 invalid.Add (variable.VariableName, variable)
         invalid
@@ -1587,7 +1587,7 @@ module Ast =
                         uses.Names.Add varName |> ignore
                         uses.Occurrences.Add (struct (argName, varName))
                         Success
-                    if (checkInputValue ctx.Schema record selection).IsSuccess then
+                    if ErrorLimit.passes (fun () -> checkInputValue ctx.Schema record selection) then
                         passedLiterals[field] <- uses
                         checkDefaults uses
                     else

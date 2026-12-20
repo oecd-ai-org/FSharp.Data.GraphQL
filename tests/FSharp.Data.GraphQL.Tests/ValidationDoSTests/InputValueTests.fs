@@ -47,6 +47,47 @@ let ``Validation of a variable default that refers to a variable terminates`` (d
     |> equals (List.replicate errorCount (canNotCoerce "x"))
 
 [<Fact>]
+let ``Validation reports the errors of a variable default that has more of them than the limit`` () =
+    // Telling the default from a valid one used up the limit of the document, so the errors of the default were left out
+    let items = String.Join (", ", Seq.replicate (DocumentLimitsDefaults.MaxValidationErrors + 50) "\"x\"")
+    let errors = validate $"query($v: [Int!] = [%s{items}]) {{ list(x: $v) }}" |> errorMessages
+    errors
+    |> List.length
+    |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
+    errors |> List.head |> equals (canNotCoerce "x")
+    errors
+    |> List.last
+    |> equals "Too many validation errors, error limit reached. Validation aborted."
+
+[<Fact>]
+let ``Validation reports the errors of the literals of a field that has more of them than the limit`` () =
+    // Telling the field from a valid one used up the limit of the document, so the errors of the field were left out
+    let items = String.Join (", ", Seq.replicate (DocumentLimitsDefaults.MaxValidationErrors + 50) "\"x\"")
+    let errors = validate $"{{ list(x: [%s{items}]) }}" |> errorMessages
+    errors
+    |> List.length
+    |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
+    errors |> List.head |> equals (canNotCoerce "x")
+    errors
+    |> List.last
+    |> equals "Too many validation errors, error limit reached. Validation aborted."
+
+[<Fact>]
+let ``Invalid defaults of variables are told from the valid ones by their first error`` () =
+    // Collecting all the errors of the 2 000 defaults to throw them away would build 200 000 of them
+    let items = String.Join (", ", Seq.replicate (DocumentLimitsDefaults.MaxValidationErrors + 1) "\"x\"")
+    let definitions = String.Join (", ", Seq.init 2_000 (fun i -> $"$v%i{i}: [Int!] = [%s{items}]"))
+    let fields = String.Join (" ", Seq.init 2_000 (fun i -> $"f%i{i}: list(x: $v%i{i})"))
+    let document = Parser.parse $"query(%s{definitions}) {{ %s{fields} }}"
+    let struct (result, allocated) =
+        runIsolated (fun () -> allocatedBy (fun () -> validateDocument introspectionSchema document))
+    result
+    |> errorMessages
+    |> List.length
+    |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
+    Assert.InRange (allocated, 0L, allocationBudget)
+
+[<Fact>]
 let ``Invalid defaults of variables are not searched for a field that references none`` () =
     let definitions = String.Join (", ", Seq.init 10_000 (fun i -> $"$v%i{i}: Int = \"x\""))
     let fields = String.Join (" ", Seq.init 10_000 (fun i -> $"f%i{i}: a"))
