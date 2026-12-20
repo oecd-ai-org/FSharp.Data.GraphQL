@@ -5,6 +5,7 @@ namespace FSharp.Data.GraphQL.Validation
 
 open System
 open System.Collections.Generic
+open System.Text.Json.Serialization
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Ast
 open FSharp.Data.GraphQL.Extensions
@@ -365,34 +366,83 @@ module Ast =
     let private selectedField (selection : SelectionInfo) =
         struct (selection.Field, selection.FragmentOrParentType.Name, selection.FragmentType.IsSome)
 
+    /// The rest of the path after the prefix, when the path starts with it
+    let rec private tryRemovePrefix (prefix : obj list) (path : obj list) =
+        match prefix, path with
+        | [], rest -> ValueSome rest
+        | expected :: prefixRest, actual :: pathRest when Object.Equals (expected, actual) -> tryRemovePrefix prefixRest pathRest
+        | _ -> ValueNone
+
     /// <summary>
-    /// Makes a check of a selected field run only once for a field that passes it.
+    /// The result of a check that was made for the selection at the first path, as it is for the selection of the same field at
+    /// the second path: the path of an error that starts with the first path starts with the second one instead.
+    /// </summary>
+    /// <remarks>
+    /// The paths of the errors lead from the root of the document, and those of the selections lead to it. An error that is
+    /// about a field inside the selection has the path of the selection at its start, so it moves with it.
+    /// </remarks>
+    let private moveResult (from : FieldPath) (target : FieldPath) (result : ValidationResult<GQLProblemDetails>) =
+        match result with
+        | Success -> Success
+        | ValidationError errors ->
+            let fromPath = List.rev from
+            ValidationError (
+                errors
+                |> List.map (fun error ->
+                    match error.Path with
+                    | Include path ->
+                        match tryRemovePrefix fromPath path with
+                        // A new error, as the extensions of an error are not for sharing
+                        | ValueSome rest -> AstError.Create (error.Message, [ yield! List.rev rest; yield! target ])
+                        | ValueNone -> error
+                    | Skip -> error
+                )
+            )
+
+    /// <summary>
+    /// The results of a check, by what the check was made for, along with the path of the selection that it was made for.
     /// </summary>
     /// <remarks>
     /// <para>
-    /// A fragment brings its fields into every selection set that spreads it, so checking each selection costs the number of
-    /// spreads times the size of a field, such as that of its arguments, and the document limits do not bound that product.
+    /// A check of a selection that was made already gives its result again for the selection at another path, which is all
+    /// that the selections of a field on one type differ in, without making the check once more. The result of a failure
+    /// is remembered as well as that of a success: the error limit stops validation after a hundred errors, yet each of those
+    /// would cost a scan of the field, such as one of its arguments.
     /// </para>
     /// <para>
-    /// The selections of a field on one type pass or fail alike and differ only in the path, which a failure reports, so
-    /// a failing field is checked wherever it is selected.
+    /// The result is moved to the path of the selection with <see cref="moveResult"/>, so each selection reports its own errors.
     /// </para>
+    /// </remarks>
+    type private RememberedResults<'Key> (comparer : IEqualityComparer<'Key>) =
+        let results = Dictionary<'Key, struct (FieldPath * ValidationResult<GQLProblemDetails>)> (comparer)
+
+        /// <summary>
+        /// The result of the check for the selection at the path: the remembered one if the check was made for the key,
+        /// and the one that the check gives otherwise.
+        /// </summary>
+        member _.GetOrCheck (key : 'Key, path : FieldPath, check : 'Argument -> ValidationResult<GQLProblemDetails>, argument : 'Argument) =
+            match results.TryGetValue key with
+            | true, struct (rememberedPath, result) -> moveResult rememberedPath path result
+            | false, _ ->
+                let result = check argument
+                results[key] <- struct (path, result)
+                result
+
+    /// <summary>
+    /// Makes a check of a selected field run only once for a field, however many selections it has.
+    /// </summary>
+    /// <remarks>
+    /// A fragment brings its fields into every selection set that spreads it, so checking each selection costs the number of
+    /// spreads times the size of a field, such as that of its arguments, and the document limits do not bound that product. The
+    /// selections of a field on one type pass or fail alike and differ only in the path that a failure reports.
     /// </remarks>
     let private checkOncePerField (ctx : ValidationContext) (check : SelectionInfo -> ValidationResult<GQLProblemDetails>) =
         if ctx.InlinableFragments.Count = 0 then
             // Only a spread brings a field into another selection set, so without fragments there is nothing to remember
             check
         else
-            let passedFields = HashSet<struct (Field * string * bool)> (selectedFieldComparer)
-            fun (selection : SelectionInfo) ->
-                let field = selectedField selection
-                if passedFields.Contains field then
-                    Success
-                else
-                    let result = check selection
-                    if result.IsSuccess then
-                        passedFields.Add field |> ignore
-                    result
+            let remembered = RememberedResults<struct (Field * string * bool)> (selectedFieldComparer)
+            fun (selection : SelectionInfo) -> remembered.GetOrCheck (selectedField selection, selection.Path, check, selection)
 
     let private onAllSelections (ctx : ValidationContext) (onSelection : SelectionInfo -> ValidationResult<GQLProblemDetails>) =
         let check = checkOncePerField ctx onSelection
@@ -514,9 +564,9 @@ module Ast =
     /// The size of a selection set before its fragment spreads are inlined.
     [<Struct>]
     type private SelectionSetShape = {
-        /// The number of fields, inline fragments and fragment spreads, nested ones included, of their directives and of the arguments of those.
+        /// The number of fields, inline fragments and fragment spreads, nested ones included, of their directives and of the arguments of those. Counting stops once the cap that the shape is measured with is reached.
         Selections : int64
-        /// The deepest nesting level; the selection set itself is level 1, and each field selection set, inline fragment, fragment spread, and list or object of an argument adds one.
+        /// The deepest nesting level, which is incomplete once the selections reach the cap; the selection set itself is level 1, and each field selection set, inline fragment, fragment spread, and list or object of an argument adds one.
         Depth : int
         /// The fragment spreads with the level of the selection set that contains each of them.
         Spreads : ResizeArray<struct (string * int)>
@@ -579,14 +629,16 @@ module Ast =
             | NamedType _ -> isNamed <- true
         depth
 
-    // Iterative, so a deeply nested document cannot overflow the stack here
-    let private getSelectionSetShape (root : Selection list) =
+    // Iterative, so a deeply nested document cannot overflow the stack here. It stops once the selections reach the cap, which
+    // rejects the document anyway, so that a document built in code, which can hold the same selection many times over, is not
+    // visited once for each path to its selections
+    let private getSelectionSetShape (selectionCap : int64) (root : Selection list) =
         let mutable selections = 0L
         let mutable depth = 0
         let spreads = ResizeArray<struct (string * int)> ()
         let pending = Stack<struct (Selection list * int)> ()
         pending.Push (struct (root, 1))
-        while pending.Count > 0 do
+        while pending.Count > 0 && selections < selectionCap do
             let struct (selectionSet, level) = pending.Pop ()
             if not selectionSet.IsEmpty && level > depth then
                 depth <- level
@@ -606,10 +658,12 @@ module Ast =
                 | FragmentSpread spread -> spreads.Add (struct (spread.Name, level))
         { Selections = selections; Depth = depth; Spreads = spreads }
 
-    let private getFragmentShapes (fragments : Dictionary<string, FragmentDefinition>) =
+    let private getFragmentShapes (selectionCap : int64) (fragments : Dictionary<string, FragmentDefinition>) =
         let shapes = Dictionary<string, SelectionSetShape> (fragments.Count, StringComparer.Ordinal)
         for KeyValue (name, fragment) in fragments do
-            shapes.Add (name, getSelectionSetShape fragment.SelectionSet)
+            let shape = getSelectionSetShape selectionCap fragment.SelectionSet
+            // Validation reads the arguments of the directives of a fragment wherever it is spread, below the level of the spread
+            shapes.Add (name, { shape with Depth = max shape.Depth (directivesDepth fragment.Directives) })
         shapes
 
     /// <summary>
@@ -676,7 +730,9 @@ module Ast =
     /// </remarks>
     let private getInlinableFragments (fragmentDefinitions : FragmentDefinition list) =
         let fragments = getFragmentsByName fragmentDefinitions
-        for name in fragments |> getFragmentShapes |> findCyclicFragments do
+        // The cycles are found in the complete shapes of the fragments, which are not too big to be traversed: the validation
+        // of a document starts with measuring it
+        for name in fragments |> getFragmentShapes Int64.MaxValue |> findCyclicFragments do
             fragments.Remove name |> ignore
         fragments
 
@@ -700,10 +756,15 @@ module Ast =
     /// and the traversal is iterative, so neither an exponential fragment bomb nor a long chain of fragments can stall
     /// or overflow it.
     /// </para>
+    /// <para>
+    /// Each selection set is traversed only until its selections reach the cap, so a document built in code that shares the
+    /// same selections many times over is not traversed once for each path to them. The depth of a document whose selections
+    /// reach the cap is not complete, and it is rejected for its selections anyway.
+    /// </para>
     /// </remarks>
     let internal measureDocument (selectionCap : int64) (ast : Document) : struct (int64 * int) =
         let fragments = getFragmentDefinitions ast |> getFragmentsByName
-        let shapes = getFragmentShapes fragments
+        let shapes = getFragmentShapes selectionCap fragments
         let cyclic = findCyclicFragments shapes
         let allFragmentSelections =
             (0L, shapes.Values)
@@ -756,7 +817,7 @@ module Ast =
                 && LanguagePrimitives.PhysicalEquality fragments[fragment.Name.Value] fragment
                 ->
                 shapes[fragment.Name.Value]
-            | _ -> getSelectionSetShape definition.SelectionSet
+            | _ -> getSelectionSetShape selectionCap definition.SelectionSet
         let mutable selections = 0L
         let mutable depth = 0
         for definition in ast.Definitions do
@@ -948,12 +1009,12 @@ module Ast =
         applicableTypes.Count > 0
 
     /// <summary>
-    /// The pairs of selections that have passed the two checks of the field selection merging rule.
+    /// The results of comparing the pairs of selections for the two checks of the field selection merging rule.
     /// </summary>
     /// <remarks>
     /// Fragment spreads inline one field many times, so without this the same pairs are compared again on every path that
-    /// leads to them, which grows exponentially with the nesting of the spreads. Only success is remembered, as a failure
-    /// reports the path, and failures are bounded by the error limit.
+    /// leads to them, which grows exponentially with the nesting of the spreads. A failing pair is remembered as well as a
+    /// passing one, and reports the path of the pair that is compared.
     /// </remarks>
     type private ComparedPairs () =
         let ids = Dictionary<struct (Field * string * bool), int> (selectedFieldComparer)
@@ -967,18 +1028,11 @@ module Ast =
                 ids[field] <- id
                 id
 
-        member val Shapes = HashSet<struct (int * int)> ()
-        member val Merges = HashSet<struct (int * int)> ()
+        member val Shapes = RememberedResults<struct (int * int)> (EqualityComparer.Default)
+        member val Merges = RememberedResults<struct (int * int)> (EqualityComparer.Default)
 
-        member _.Check (passed : HashSet<struct (int * int)>, fieldA : SelectionInfo, fieldB : SelectionInfo, check) =
-            let pair = struct (idOf fieldA, idOf fieldB)
-            if passed.Contains pair then
-                Success
-            else
-                let result : ValidationResult<GQLProblemDetails> = check ()
-                if result.IsSuccess then
-                    passed.Add pair |> ignore
-                result
+        member _.Check (remembered : RememberedResults<struct (int * int)>, fieldA : SelectionInfo, fieldB : SelectionInfo, check) =
+            remembered.GetOrCheck (struct (idOf fieldA, idOf fieldB), fieldA.Path, check, ())
 
     let rec private sameResponseShape (compared : ComparedPairs) (fieldA : SelectionInfo, fieldB : SelectionInfo) =
         compared.Check (
@@ -1459,26 +1513,44 @@ module Ast =
 
     /// <summary>
     /// Checks the default value of the variable against its declared type. A default value is a constant, so a variable in
-    /// one can not be coerced: following it would never end for a default that refers to its own variable.
+    /// one is not followed: it would never end for a default that refers to its own variable. It is reported along with the
+    /// definition of the variable by <see cref="validateVariableDefaultsAreConstant"/>, whether a field uses the variable or not.
     /// </summary>
     let private checkVariableDefault (schemaInfo : SchemaInfo) (path : FieldPath) (argName : string) (variable : VariableDefinition) =
         match variable.DefaultValue with
         | None -> Success
         | Some defaultValue ->
             match schemaInfo.TryGetInputType (variable.Type) with
-            | Some typeRef -> checkIsCoercible schemaInfo path (fun name _ -> canNotCoerce path name) typeRef argName defaultValue
+            | Some typeRef -> checkIsCoercible schemaInfo path (fun _ _ -> Success) typeRef argName defaultValue
             | None -> canNotCoerce path argName
+
+    /// <summary>
+    /// A variable whose default value does not match its type, along with the errors that were found in the default.
+    /// </summary>
+    type private InvalidDefault = {
+        Variable : VariableDefinition
+        /// The errors of the default for each name of an argument or input field that takes the variable, as the errors name it.
+        /// The fields that take the variable under one name differ in the path of the errors only, so the default is not checked
+        /// again for each of them.
+        Reported : RememberedResults<string>
+    }
 
     /// The variables of a definition whose default values do not match their types. The first definition of a name wins.
     let private getVariablesWithInvalidDefaults (schemaInfo : SchemaInfo) (variables : VariableDefinition list) =
         let names = HashSet<string> (StringComparer.Ordinal)
-        let invalid = Dictionary<string, VariableDefinition> (StringComparer.Ordinal)
+        let invalid = Dictionary<string, InvalidDefault> (StringComparer.Ordinal)
         for variable in variables do
             if
                 names.Add variable.VariableName
-                && not (checkVariableDefault schemaInfo [] variable.VariableName variable).IsSuccess
+                && not (ErrorLimit.passes (fun () -> checkVariableDefault schemaInfo [] variable.VariableName variable))
             then
-                invalid.Add (variable.VariableName, variable)
+                invalid.Add (
+                    variable.VariableName,
+                    {
+                        Variable = variable
+                        Reported = RememberedResults<string> (StringComparer.Ordinal)
+                    }
+                )
         invalid
 
     /// <summary>
@@ -1505,7 +1577,7 @@ module Ast =
         )
 
     /// Whether any of the variables has an invalid default. The smaller of the two is walked, as either can be large
-    let private usesInvalidDefault (invalidDefaults : Dictionary<string, VariableDefinition>) (uses : VariableUses) =
+    let private usesInvalidDefault (invalidDefaults : Dictionary<string, InvalidDefault>) (uses : VariableUses) =
         if uses.Names.Count <= invalidDefaults.Count then
             uses.Names |> Seq.exists invalidDefaults.ContainsKey
         else
@@ -1515,6 +1587,7 @@ module Ast =
         // The literal values of a field that can be coerced can be coerced in every definition, so they are checked once.
         // Only the defaults of the variables that the field references differ between the definitions
         let passedLiterals = Dictionary<struct (Field * string * bool), VariableUses> (selectedFieldComparer)
+        let checkDefaultOf = fun struct (path, argName, variable) -> checkVariableDefault ctx.Schema path argName variable
         ctx.Definitions
         |> ValidationResult.collect (fun def ->
             let struct (variables, selectionSet) =
@@ -1525,7 +1598,13 @@ module Ast =
             let checkArguments (selection : SelectionInfo) =
                 let checkDefault (argName : string) (varName : string) =
                     match invalidDefaults.TryGetValue varName with
-                    | true, variable -> checkVariableDefault ctx.Schema selection.Path argName variable
+                    | true, invalid ->
+                        invalid.Reported.GetOrCheck (
+                            argName,
+                            selection.Path,
+                            checkDefaultOf,
+                            struct (selection.Path, argName, invalid.Variable)
+                        )
                     | false, _ -> Success
                 let checkDefaults (uses : VariableUses) =
                     if invalidDefaults.Count = 0 || not (usesInvalidDefault invalidDefaults uses) then
@@ -1545,7 +1624,7 @@ module Ast =
                         uses.Names.Add varName |> ignore
                         uses.Occurrences.Add (struct (argName, varName))
                         Success
-                    if (checkInputValue ctx.Schema record selection).IsSuccess then
+                    if ErrorLimit.passes (fun () -> checkInputValue ctx.Schema record selection) then
                         passedLiterals[field] <- uses
                         checkDefaults uses
                     else
@@ -1816,6 +1895,38 @@ module Ast =
                             $"A variable '$%s{var.VariableName}' has a type is not an input type defined by the schema (%s{var.Type.ToString ()})."
                         )
                     | _ -> Success)
+            | _ -> Success)
+
+    /// Whether the value is a variable or has one among its items or fields, at any depth
+    let rec private refersToVariable (value : InputValue) =
+        match value with
+        | VariableName _ -> true
+        | ListValue items -> items |> List.exists refersToVariable
+        | ObjectValue props -> props |> Map.exists (fun _ item -> refersToVariable item)
+        | _ -> false
+
+    /// Reports a default value of a variable that refers to a variable, as a default value is a constant: it is used when no value
+    /// is passed for the variable, so there are no values of variables to take.
+    let internal validateVariableDefaultsAreConstant (ctx : ValidationContext) =
+        ctx.Document.Definitions
+        |> ValidationResult.collect (function
+            | OperationDefinition def ->
+                def.VariableDefinitions
+                |> ValidationResult.collect (fun var ->
+                    let isConstant =
+                        match var.DefaultValue with
+                        | Some defaultValue -> not (refersToVariable defaultValue)
+                        | None -> true
+                    match def.Name, isConstant with
+                    | _, true -> Success
+                    | ValueSome operationName, false ->
+                        AstError.AsResult (
+                            $"A variable '$%s{var.VariableName}' in operation '%s{operationName}' has a default value that refers to a variable. A default value must be a constant."
+                        )
+                    | ValueNone, false ->
+                        AstError.AsResult (
+                            $"A variable '$%s{var.VariableName}' has a default value that refers to a variable. A default value must be a constant."
+                        ))
             | _ -> Success)
 
     let private checkVariablesDefinedInDirective (variableDefinitions : Set<string>) (path : FieldPath) (directive : Directive) =
@@ -2343,6 +2454,7 @@ module Ast =
         validateDeferStreamDirectiveLabels
         validateVariableUniqueness
         validateVariablesAsInputTypes
+        validateVariableDefaultsAreConstant
         validateVariablesUsesDefined
         validateAllVariablesUsed
         validateVariableUsagesAllowed

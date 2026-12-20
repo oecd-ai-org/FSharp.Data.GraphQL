@@ -29,7 +29,7 @@ module Result =
 
 /// <summary>
 /// The number of errors beyond which <see cref="ValidationResult.collect"/> stops collecting for the document that the current
-/// thread validates.
+/// thread validates, and whether it has stopped.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -43,6 +43,11 @@ module Result =
 /// because the rules reach <see cref="ValidationResult.collect"/> through helpers that take no context.
 /// </para>
 /// <para>
+/// Once a collection holds more errors than the limit, every other collection stops as well, however it is nested: the
+/// errors that follow cannot change the result, and each collection counts only the errors that it gathers itself, so a
+/// selection with more errors of its own than are reported would still have all its children validated.
+/// </para>
+/// <para>
 /// The validation of a document is not parallel: it runs on one thread from start to end. A server validates the documents of
 /// several requests at the same time though, each on a thread of its own, so the limit is kept per thread: a single static
 /// limit would be shared by all of them.
@@ -50,10 +55,25 @@ module Result =
 /// </remarks>
 module internal ErrorLimit =
 
-    let private limits = new ThreadLocal<int> (fun () -> Int32.MaxValue)
+    /// The limit of the errors that are collected and whether they have exceeded it, for the scope of a limit.
+    [<Sealed>]
+    type Scope
+        /// <param name="limit">The number of errors beyond which collecting stops.</param>
+        (limit : int) =
+
+        /// The number of errors beyond which collecting stops.
+        member _.Limit = limit
+
+        /// Whether a collection has held more errors than the limit, after which no collecting goes on.
+        member val IsExhausted = false with get, set
+
+    let private scopes = new ThreadLocal<Scope> (fun () -> Scope Int32.MaxValue)
+
+    /// The scope of the limit that the current thread collects within: unlimited, unless a limit is in scope.
+    let scope () = scopes.Value
 
     /// The number of errors beyond which collecting stops: unlimited, unless a limit is in scope.
-    let current () = limits.Value
+    let current () = scopes.Value.Limit
 
     /// <summary>
     /// Limits the errors that the current thread collects until the returned scope is disposed, which restores the limit
@@ -61,11 +81,29 @@ module internal ErrorLimit =
     /// </summary>
     /// <param name="limit">The number of errors beyond which collecting stops.</param>
     let within (limit : int) : IDisposable =
-        let previous = limits.Value
-        limits.Value <- limit
+        let previous = scopes.Value
+        scopes.Value <- Scope limit
         { new IDisposable with
-            member _.Dispose () = limits.Value <- previous
+            member _.Dispose () = scopes.Value <- previous
         }
+
+    /// <summary>
+    /// Whether a check finds no errors, for a check whose errors are not reported.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The first error decides, so the check stops there: collecting all the errors of a large value to throw them away builds
+    /// as many errors as the value has parts, however few of them validation reports.
+    /// </para>
+    /// <para>
+    /// The check runs in a scope of its own, so that the errors it finds do not exhaust the limit of the validation: that would
+    /// stop the collections that report the errors of the document, which would then be reported without any.
+    /// </para>
+    /// </remarks>
+    /// <param name="check">The check, which is run once.</param>
+    let inline passes ([<InlineIfLambda>] check : unit -> ValidationResult<'Err>) : bool =
+        use _ = within 0
+        (check ()).IsSuccess
 
 module ValidationResult =
 
@@ -81,7 +119,8 @@ module ValidationResult =
     /// </summary>
     /// <remarks>
     /// While validation of a document is running, the sequence is not called any further once more errors than validation
-    /// reports are accumulated: the errors after them cannot change the result.
+    /// reports are accumulated: the errors after them cannot change the result. This holds for every collection of the
+    /// document, not only for the one that accumulated them, so the nested and the following ones stop at once.
     /// </remarks>
     let collect (f : 'T -> ValidationResult<'Err>) (xs : 'T seq) : ValidationResult<'Err> =
         match xs with
@@ -90,18 +129,22 @@ module ValidationResult =
         | _ ->
             // Seq.fold does not fit: it goes through all the items, and this has to stop at the limit. Joining the errors with @@
             // on every step, as a fold would, also copies those already found, so many errors would take quadratic time
-            let limit = ErrorLimit.current ()
+            let scope = ErrorLimit.scope ()
             let mutable errors = ListCollector<'Err> ()
             let mutable count = 0
             let mutable failed = false
             use items = xs.GetEnumerator ()
-            while count <= limit && items.MoveNext () do
+            while not scope.IsExhausted && items.MoveNext () do
                 match f items.Current with
                 | Success -> ()
                 | ValidationError e ->
                     failed <- true
                     errors.AddMany e
                     count <- count + e.Length
+                    // Counting from zero in every collection would let the children of a selection with too many errors of its
+                    // own be validated in full, so this stops the others too
+                    if count > scope.Limit then
+                        scope.IsExhausted <- true
             if failed then ValidationError (errors.Close ()) else Success
 
     let mapErrors (f : 'Err1 -> 'Err2) (res : ValidationResult<'Err1>) : ValidationResult<'Err2> =
