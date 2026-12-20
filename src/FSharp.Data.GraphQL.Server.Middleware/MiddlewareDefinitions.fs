@@ -241,23 +241,24 @@ type internal ObjectListFilterMiddleware<'ObjectType, 'ListType> (reportToMetada
         (ctx : ExecutionContext)
         (next : ExecutionContext -> AsyncVal<GQLExecutionResult>)
         =
-        // Whether the field of the object type has the filter argument that the middleware defines, and not an argument
-        // that is named alike and has nothing to do with the middleware. The arguments are those the executor takes, as
-        // the definition of a field in a plan may be that of the type before the middleware added the argument to it.
-        let hasFilterArgument (owner : string) (field : ExecutionInfo) =
+        // The type of the filter argument of a field of the object type, if the values of the argument are object list filters,
+        // as those of the argument that the middleware defines are, and not those of an argument that is named alike and has
+        // nothing to do with the middleware. The arguments are those the executor takes, as the definition of a field in a
+        // plan may be that of the type before the middleware added the argument to it.
+        let tryFindFilterType (owner : string) (field : ExecutionInfo) =
             ctx.FieldExecuteMap.GetArgs (owner, field.Definition.Name)
             |> ValueOption.ofObj
             // The fields of a subscription are not in the map: the executor takes their arguments from the definition
             |> ValueOption.defaultValue field.Definition.Args
-            |> Array.exists (fun arg ->
-                String.Equals (arg.Name, "filter", StringComparison.Ordinal)
-                && (match arg.TypeDef :> TypeDef with
-                    | Nullable (:? InputCustomDefinition<ObjectListFilter>)
-                    | :? InputCustomDefinition<ObjectListFilter> -> true
-                    | _ -> false)
+            |> Array.vtryFind (fun arg -> String.Equals (arg.Name, "filter", StringComparison.Ordinal))
+            |> ValueOption.bind (fun arg ->
+                match arg.TypeDef :> TypeDef with
+                | Nullable (:? InputCustomDefinition<ObjectListFilter> as filterType)
+                | (:? InputCustomDefinition<ObjectListFilter> as filterType) -> ValueSome filterType
+                | _ -> ValueNone
             )
-        // The filters of the filter argument of a list field
-        let fieldFilters (field : ExecutionInfo) =
+        // The filters of the filter argument of a list field, coerced by the type of the argument, as the executor does
+        let fieldFilters (filterType : InputCustomDefinition<ObjectListFilter>) (field : ExecutionInfo) =
             let filterResults =
                 field.Ast.Arguments
                 |> Seq.map (fun x ->
@@ -266,7 +267,7 @@ type internal ObjectListFilterMiddleware<'ObjectType, 'ListType> (reportToMetada
                     | "filter", (VariableName variableName) ->
                         Ok (ctx.Variables[variableName] |> ValueOption.ofObj |> ValueOption.map (fun filter -> filter :?> ObjectListFilter))
                     | "filter", inlineConstant ->
-                        ObjectListFilterType.CoerceInput inputContext (InlineConstant inlineConstant) ctx.Variables
+                        filterType.CoerceInput inputContext (InlineConstant inlineConstant) ctx.Variables
                         |> Result.map ValueOption.ofObj
                     | _ -> Ok ValueNone
                 )
@@ -327,12 +328,14 @@ type internal ObjectListFilterMiddleware<'ObjectType, 'ListType> (reportToMetada
             | ResolveAbstraction _ ->
                 let path = parent.Child field.Ast.AliasOrName
                 if path.FirstWalkOf field.Kind then collectSelectedFilters path field else Ok ()
-            | ResolveCollection item when hasFilterArgument owner item ->
-                let path = parent.Child field.Ast.AliasOrName
-                fieldFilters item
-                |> Result.map (List.iter (fun filter -> filters.TryAdd (path, filter) |> ignore))
-            // The list fields without the filter argument of the middleware are not filtered
-            | ResolveCollection _ -> Ok ()
+            | ResolveCollection item ->
+                match tryFindFilterType owner item with
+                | ValueSome filterType ->
+                    let path = parent.Child field.Ast.AliasOrName
+                    fieldFilters filterType item
+                    |> Result.map (List.iter (fun filter -> filters.TryAdd (path, filter) |> ignore))
+                // The list fields without a filter argument that holds object list filters are not filtered
+                | ValueNone -> Ok ()
             // The fields of a deferred fragment belong to the object that contains the fragment
             | ResolveDeferredFragment (_, _, _, fragmentFields) ->
                 if parent.FirstWalkOf field.Kind then collectFilters parent owner fragmentFields else Ok ()

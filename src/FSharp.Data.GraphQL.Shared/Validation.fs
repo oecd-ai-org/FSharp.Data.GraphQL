@@ -1648,12 +1648,13 @@ module Ast =
     /// The names of the types that an object of a type can be taken for: the type itself and its possible types.
     /// </summary>
     /// <remarks>
-    /// An interface may have thousands of possible types, so they are listed once for every type of the schema instead of for
-    /// every fragment.
+    /// An interface may have thousands of possible types, so they are listed once for every type of the schema, and compared
+    /// once with those of another type, instead of for every fragment.
     /// </remarks>
     [<Sealed>]
     type private PossibleTypeNames () =
         let namesByType = Dictionary<string, HashSet<string>> (StringComparer.Ordinal)
+        let overlaps = Dictionary<struct (string * string), bool> ()
 
         let namesOf (introspectionType : IntrospectionType) =
             match namesByType.TryGetValue introspectionType.Name with
@@ -1669,10 +1670,25 @@ module Ast =
 
         /// Whether an object can be of both types
         member _.Overlap (first : IntrospectionType, second : IntrospectionType) =
-            let first = namesOf first
-            let second = namesOf second
-            // The set given to Overlaps is gone through, so it is the smaller one
-            if first.Count < second.Count then second.Overlaps first else first.Overlaps second
+            // Two types overlap in either order, so a pair has one entry
+            let pair =
+                if String.CompareOrdinal (first.Name, second.Name) <= 0 then
+                    struct (first.Name, second.Name)
+                else
+                    struct (second.Name, first.Name)
+            match overlaps.TryGetValue pair with
+            | true, overlap -> overlap
+            | false, _ ->
+                let first = namesOf first
+                let second = namesOf second
+                // The set given to Overlaps is gone through, so it is the smaller one
+                let overlap =
+                    if first.Count < second.Count then
+                        second.Overlaps first
+                    else
+                        first.Overlaps second
+                overlaps.Add (pair, overlap)
+                overlap
 
     let private checkFragmentSpreadIsPossibleInSelection
         (possibleTypes : PossibleTypeNames)
@@ -1767,6 +1783,14 @@ module Ast =
         Uses = Dictionary<string, int[]> (StringComparer.Ordinal)
     }
 
+    /// What makes the use of a variable an error in the operation that defines it
+    type private VariableErrors =
+        /// The default value of the variable can not be coerced to the type of the variable, so each use is an error for
+        /// everything that is wrong with it
+        | InvalidDefaultValue of ValueDiagnostics
+        /// The type of the variable is not an input type that the schema defines, so each use is an error
+        | UnknownType
+
     /// Collects the diagnostics that the walk of a value finds
     [<Sealed>]
     type private DiagnosticsBuilder
@@ -1816,7 +1840,7 @@ module Ast =
     /// Every operation checks the argument values of the fragments it spreads, so the values of a fragment spread by
     /// thousands of operations would be checked thousands of times. Whether a value can be coerced does not depend on
     /// the operation, except through the default values of the variables used in it, so each value is checked once,
-    /// and each operation checks only the variables it defines that the value uses.
+    /// and each operation looks only for the variables whose default values are wrong in it.
     /// </para>
     /// <para>
     /// The same goes for the value that can not be coerced: what is wrong with it is found once, and each operation that
@@ -1828,13 +1852,9 @@ module Ast =
         /// <param name="schemaInfo">The schema the document is validated against.</param>
         (schemaInfo : SchemaInfo) =
 
-        let variableTypes = Dictionary<VariableDefinition, IntrospectionTypeRef option> (HashIdentity.Reference)
-        let variableUsages =
-            Dictionary<struct (InputValue * IntrospectionTypeRef), Dictionary<string, string> voption> (valueTypeComparer)
+        let usedVariables = Dictionary<struct (InputValue * IntrospectionTypeRef), HashSet<string> voption> (valueTypeComparer)
 
         let literalDiagnostics = Dictionary<struct (InputValue * IntrospectionTypeRef), ValueDiagnostics> (valueTypeComparer)
-
-        let defaultValueDiagnostics = Dictionary<struct (InputValue * IntrospectionTypeRef), ValueDiagnostics> (valueTypeComparer)
 
         let inputFields = Dictionary<string, struct (Dictionary<string, IntrospectionTypeRef> * string[])> (StringComparer.Ordinal)
 
@@ -1860,12 +1880,11 @@ module Ast =
                 inputFields.Add (inputType.Name, found)
                 found
 
-        // Whether the value can be coerced to the type apart from the variables in it, which are added to the usages
-        // with the name of the argument or input field each is first used in, as the errors of checkInputValue name them
-        let rec isCoercible (typeRef : IntrospectionTypeRef) (name : string) (value : InputValue) (usages : Dictionary<string, string>) =
+        // Whether the value can be coerced to the type apart from the variables in it, whose names are added to the used ones
+        let rec isCoercible (typeRef : IntrospectionTypeRef) (value : InputValue) (used : HashSet<string>) =
             match value with
             | NullValue -> typeRef.Kind <> TypeKind.NON_NULL
-            | _ when typeRef.Kind = TypeKind.NON_NULL -> isCoercible typeRef.OfType.Value name value usages
+            | _ when typeRef.Kind = TypeKind.NON_NULL -> isCoercible typeRef.OfType.Value value used
             | IntValue _ ->
                 match typeRef.Name, typeRef.Kind with
                 | ValueSome ("ID" | "Int" | "Long" | "Float"), TypeKind.SCALAR -> true
@@ -1882,7 +1901,7 @@ module Ast =
                 match typeRef.Kind with
                 | TypeKind.LIST when typeRef.OfType.IsSome ->
                     values
-                    |> List.forall (fun item -> isCoercible typeRef.OfType.Value name item usages)
+                    |> List.forall (fun item -> isCoercible typeRef.OfType.Value item used)
                 | _ -> false
             | ObjectValue props ->
                 match typeRef.Kind with
@@ -1897,16 +1916,15 @@ module Ast =
                         && props
                            |> Seq.forall (fun (KeyValue (fieldName, fieldValue)) ->
                                match fieldTypes.TryGetValue fieldName with
-                               | true, fieldType -> isCoercible fieldType fieldName fieldValue usages
+                               | true, fieldType -> isCoercible fieldType fieldValue used
                                | false, _ -> false
                            )
                     | ValueNone -> false
                 | _ -> false
             | VariableName variableName ->
-                // Whether the default value of a variable can be coerced does not depend on how often the value uses it,
-                // whereas every operation checks each variable listed: the diagnostic of each use is left to walk
-                if not (usages.ContainsKey variableName) then
-                    usages.Add (variableName, name)
+                // Every operation goes through the variables listed, so a variable is listed once however often the value uses it:
+                // the diagnostic of each use is left to walk
+                used.Add variableName |> ignore
                 true
 
         // Finds in order what is wrong with the value, as the errors of the value are reported, and the variables used in it:
@@ -1982,27 +2000,21 @@ module Ast =
             | VariableName _ when inDefaultValue -> ()
             | VariableName variableName -> builder.AddUse (variableName, name)
 
-        member _.Schema = schemaInfo
+        let findDiagnostics (inDefaultValue : bool) (typeRef : IntrospectionTypeRef) (value : InputValue) =
+            let builder = DiagnosticsBuilder (ErrorLimit.current ())
+            walk inDefaultValue typeRef null value builder
+            builder.Build ()
 
-        /// The input type of the variable, if the schema defines it
-        member _.TryGetVariableType (definition : VariableDefinition) =
-            match variableTypes.TryGetValue definition with
-            | true, found -> found
-            | false, _ ->
-                let found = schemaInfo.TryGetInputType definition.Type
-                variableTypes.Add (definition, found)
-                found
-
-        /// The variables used in a value, each with the name of the argument or input field it is first used in, when the
-        /// value can be coerced to the type apart from them, and nothing when it cannot.
-        member _.TryGetVariableUsages (typeRef : IntrospectionTypeRef, name : string, value : InputValue) =
+        /// The names of the variables used in a value, when the value can be coerced to the type apart from them, and nothing
+        /// when it cannot.
+        member _.TryGetUsedVariables (typeRef : IntrospectionTypeRef, value : InputValue) =
             let key = struct (value, typeRef)
-            match variableUsages.TryGetValue key with
+            match usedVariables.TryGetValue key with
             | true, found -> found
             | false, _ ->
-                let usages = Dictionary<string, string> (StringComparer.Ordinal)
-                let found = if isCoercible typeRef name value usages then ValueSome usages else ValueNone
-                variableUsages.Add (key, found)
+                let used = HashSet<string> (StringComparer.Ordinal)
+                let found = if isCoercible typeRef value used then ValueSome used else ValueNone
+                usedVariables.Add (key, found)
                 found
 
         /// <summary>
@@ -2011,50 +2023,46 @@ module Ast =
         /// </summary>
         /// <remarks>
         /// The value is walked once for each type that it is coerced to, whichever arguments use it: the errors are made
-        /// up of the diagnostics when they are reported, as a default value is coerced for the arguments using its variable.
+        /// up of the diagnostics when they are reported.
         /// </remarks>
-        member _.GetDiagnostics (inDefaultValue : bool, typeRef : IntrospectionTypeRef, value : InputValue) =
-            let cache = if inDefaultValue then defaultValueDiagnostics else literalDiagnostics
+        member _.GetDiagnostics (typeRef : IntrospectionTypeRef, value : InputValue) =
             let key = struct (value, typeRef)
-            match cache.TryGetValue key with
+            match literalDiagnostics.TryGetValue key with
             | true, found -> found
             | false, _ ->
-                let builder = DiagnosticsBuilder (ErrorLimit.current ())
-                walk inDefaultValue typeRef null value builder
-                let found = builder.Build ()
-                cache.Add (key, found)
+                let found = findDiagnostics false typeRef value
+                literalDiagnostics.Add (key, found)
                 found
 
-    /// Whether the default value of every variable used in a value can be coerced to the type of the variable, apart from
-    /// the variables in it
-    let private defaultValuesAreCoercible
-        (state : InputValueState)
-        (variables : IReadOnlyDictionary<string, VariableDefinition>)
-        (usages : IReadOnlyDictionary<string, string>)
-        =
-        let isCoercible (variableName : string) (name : string) =
-            match variables.TryGetValue variableName with
-            | true, definition when definition.DefaultValue.IsSome ->
-                match state.TryGetVariableType definition with
-                // A default value must be a constant: the variables in it are reported by
-                // validateVariableDefaultValuesAreConstant and never followed, so only the rest of the value is checked
+        /// <summary>
+        /// What makes the use of a variable an error in the operation that defines it, or nothing when a value may use it.
+        /// </summary>
+        member _.TryGetVariableErrors (definition : VariableDefinition) =
+            match definition.DefaultValue with
+            | Some defaultValue ->
+                match schemaInfo.TryGetInputType definition.Type with
                 | Some variableType ->
-                    let usages = state.TryGetVariableUsages (variableType, name, definition.DefaultValue.Value)
-                    usages.IsSome
-                | None -> false
-            | _ -> true
-        // Only a variable that the operation defines and the value uses can have a default value that does not coerce, so
-        // the smaller of the two sets is walked: an operation spreading a fragment that uses thousands of variables would
-        // otherwise walk all of them to find the few it defines
-        if variables.Count <= usages.Count then
-            variables
-            |> Seq.forall (fun (KeyValue (variableName, _)) ->
-                match usages.TryGetValue variableName with
-                | true, name -> isCoercible variableName name
-                | false, _ -> true
-            )
-        else
-            usages |> Seq.forall (fun (KeyValue (variableName, name)) -> isCoercible variableName name)
+                    // A default value must be a constant: the variables in it are reported by
+                    // validateVariableDefaultValuesAreConstant and never followed, so only the rest of the value is checked
+                    let diagnostics = findDiagnostics true variableType defaultValue
+                    if diagnostics.Reasons.Length > 0 then
+                        ValueSome (InvalidDefaultValue diagnostics)
+                    else
+                        ValueNone
+                | None -> ValueSome UnknownType
+            | None -> ValueNone
+
+    /// Whether a value uses none of the variables whose use is an error in an operation
+    let private usesNoneOf (invalidVariables : IReadOnlyDictionary<string, VariableErrors>) (used : HashSet<string>) =
+        // The variables of most operations are all right. Otherwise the smaller of the two sets is walked: an operation
+        // spreading a fragment that uses thousands of variables would walk all of them to find the few that are wrong in it
+        invalidVariables.Count = 0
+        || (if invalidVariables.Count <= used.Count then
+                invalidVariables.Keys
+                |> Seq.forall (fun name -> not (used.Contains name))
+            else
+                used
+                |> Seq.forall (fun name -> not (invalidVariables.ContainsKey name)))
 
     /// The message of the error that a diagnostic is reported as, for the argument that the walk of the value started at
     let private describe (argumentName : string) (diagnostic : Diagnostic) =
@@ -2075,14 +2083,6 @@ module Ast =
         | DiagnosticKind.VariableUse ->
             $"Argument field or value named '%s{name}' can not be coerced. It does not match a valid literal representation for the type."
 
-    /// What the uses of a variable in a value add to the errors of the value in an operation that defines the variable
-    type private VariableErrors =
-        /// The default value of the variable can not be coerced to the type of the variable, so each use is an error for
-        /// everything that is wrong with it
-        | InvalidDefaultValue of ValueDiagnostics
-        /// The type of the variable is not an input type that the schema defines, so each use is an error
-        | UnknownType
-
     /// <summary>
     /// A cursor over the positions, in order, of the events of a value that are errors in an operation: either the errors of
     /// the value apart from the variables in it, or the uses of a single variable.
@@ -2090,13 +2090,16 @@ module Ast =
     [<Sealed>]
     type private ErrorPositions
         /// <param name="positions">The positions in the events of the value, in order, of at least one event.</param>
-        /// <param name="variable">The definition of the variable whose uses the positions are, or nothing for the errors of the value.</param>
-        (positions : int[], variable : VariableDefinition voption) =
+        /// <param name="variableErrors">
+        /// What makes each use an error, for the uses of a variable, or nothing for the errors of the value.
+        /// </param>
+        (positions : int[], variableErrors : VariableErrors voption) =
 
         let mutable index = 0
 
-        /// The variable whose uses the positions are, or nothing for the errors of the value apart from the variables in it
-        member _.Variable = variable
+        /// What makes each use an error, for the uses of a variable, or nothing for the errors of the value apart from the
+        /// variables in it
+        member _.VariableErrors = variableErrors
 
         /// The position of the event that is next
         member _.Current = positions[index]
@@ -2111,115 +2114,104 @@ module Ast =
     let private byCurrentPosition =
         Comparer<ErrorPositions>.Create (fun first second -> first.Current.CompareTo second.Current)
 
+    /// <summary>
+    /// Checks the values of the arguments of a selected field in an operation.
+    /// </summary>
+    /// <param name="state">What is known about the values of the document.</param>
+    /// <param name="invalidVariables">The variables of the operation whose use is an error, by name.</param>
+    /// <param name="selection">The field, with the path that its errors are reported at.</param>
     let private checkInputValue
         (state : InputValueState)
-        (variables : IReadOnlyDictionary<string, VariableDefinition>)
+        (invalidVariables : IReadOnlyDictionary<string, VariableErrors>)
         (selection : SelectionInfo)
         =
-        let schemaInfo = state.Schema
         let report (message : string) = AstError.AsResult (message, selection.Path)
-        // What the uses of the variable are in an operation that defines it with a default value, which is nothing when the
-        // default value can be coerced
-        let variableErrors (definition : VariableDefinition) =
-            match state.TryGetVariableType definition with
-            | Some variableType ->
-                let defaults = state.GetDiagnostics (true, variableType, definition.DefaultValue.Value)
-                if defaults.Reasons.Length > 0 then ValueSome (InvalidDefaultValue defaults) else ValueNone
-            | None -> ValueSome UnknownType
-        // Reports every error of the value in order, from what was found in the value once: run only once the value or the
-        // default value of a variable used in it is known not to coerce, so that a valid value is walked once per document
+        // Reports every error of the value in order, from what was found in the value once: run only once the value is known
+        // not to coerce, or to use a variable whose use is an error, so that a valid value is walked once per document
         // instead of once per operation, and an invalid value is walked once instead of once per operation reporting it
         let reportDiagnostics (argumentName : string) (diagnostics : ValueDiagnostics) =
-            // The errors of the value apart from the variables in it, and the uses of the variables that the operation
-            // defines with a default value: the others are not errors, and so not gone through. All the uses of a variable are
-            // errors when its default value can not be coerced or its type is not known, and none otherwise, which is found
-            // when a use of the variable is reached: the default value is coerced once for the document, so every use after
-            // the first finds that again at once.
+            // The errors of the value apart from the variables in it, and the uses of the variables whose use is an error: the
+            // other uses are not gone through
             let pending = SortedSet<ErrorPositions> (byCurrentPosition)
             if diagnostics.Reasons.Length > 0 then
                 pending.Add (ErrorPositions (diagnostics.Reasons, ValueNone)) |> ignore
-            let consider (usePositions : int[]) (definition : VariableDefinition) =
-                pending.Add (ErrorPositions (usePositions, ValueSome definition)) |> ignore
-            // The smaller of the variables of the operation and those of the value is walked, as in defaultValuesAreCoercible
+            let consider (usePositions : int[]) (variableErrors : VariableErrors) =
+                pending.Add (ErrorPositions (usePositions, ValueSome variableErrors))
+                |> ignore
+            // The smaller of the invalid variables of the operation and those of the value is walked, as in usesNoneOf
             let uses = diagnostics.Uses
-            if variables.Count <= uses.Count then
-                for KeyValue (variableName, definition) in variables do
+            if invalidVariables.Count <= uses.Count then
+                for KeyValue (variableName, variableErrors) in invalidVariables do
                     match uses.TryGetValue variableName with
-                    | true, usePositions -> consider usePositions definition
+                    | true, usePositions -> consider usePositions variableErrors
                     | false, _ -> ()
             else
                 for KeyValue (variableName, usePositions) in uses do
-                    match variables.TryGetValue variableName with
-                    | true, definition -> consider usePositions definition
+                    match invalidVariables.TryGetValue variableName with
+                    | true, variableErrors -> consider usePositions variableErrors
                     | false, _ -> ()
             // The errors are made one at a time, in the order of the value, and handed to a single collector, so the replay
-            // stops at the limit even when a single use of a variable adds more errors than that, and neither the uses that
-            // follow nor the default values of the variables that are used after them are looked at.
+            // stops at the limit even when a single use of a variable adds more errors than that, and the uses that follow are
+            // not looked at.
             seq {
                 while pending.Count > 0 do
                     let source = pending.Min
                     pending.Remove source |> ignore
                     let diagnostic = diagnostics.Events[source.Current]
-                    let failure = source.Variable |> ValueOption.bind variableErrors
-                    if source.Variable.IsNone || failure.IsSome then
-                        if source.MoveNext () then
-                            pending.Add source |> ignore
-                        match failure with
-                        | ValueSome (InvalidDefaultValue defaults) ->
-                            // The default value is reported for the argument or input field that uses the variable
-                            let useName =
-                                match diagnostic.Name with
-                                | null -> argumentName
-                                | useName -> useName
-                            for reason in defaults.Events do
-                                yield report (describe useName reason)
-                        | _ -> yield report (describe argumentName diagnostic)
+                    if source.MoveNext () then
+                        pending.Add source |> ignore
+                    match source.VariableErrors with
+                    | ValueSome (InvalidDefaultValue defaults) ->
+                        // The default value is reported for the argument or input field that uses the variable
+                        let useName =
+                            match diagnostic.Name with
+                            | null -> argumentName
+                            | useName -> useName
+                        for reason in defaults.Events do
+                            yield report (describe useName reason)
+                    | ValueSome UnknownType
+                    | ValueNone -> yield report (describe argumentName diagnostic)
             }
             |> ValidationResult.collect id
         selection.Field.Arguments
         |> ValidationResult.collect (fun arg ->
             match selection.InputValues |> Array.vtryFind (fun x -> x.Name = arg.Name) with
             | ValueSome input ->
-                match state.TryGetVariableUsages (input.Type, arg.Name, arg.Value) with
-                | ValueSome usages when defaultValuesAreCoercible state variables usages -> Success
-                | _ -> reportDiagnostics arg.Name (state.GetDiagnostics (false, input.Type, arg.Value))
+                match state.TryGetUsedVariables (input.Type, arg.Value) with
+                | ValueSome used when used |> usesNoneOf invalidVariables -> Success
+                | _ -> reportDiagnostics arg.Name (state.GetDiagnostics (input.Type, arg.Value))
             | ValueNone -> Success
         )
 
     /// <summary>
-    /// The variables of an operation that have a default value, by name, the first definition of a name winning as in the
-    /// rest of validation.
+    /// The variables of an operation whose use is an error, by name, the first definition of a name winning as in the rest of
+    /// validation.
     /// </summary>
     /// <remarks>
-    /// Only a default value can fail to coerce where a variable is used, and every operation spreading a fragment goes
-    /// through these variables for each argument of it, so the others are left out.
+    /// Every operation looks for these variables in each field of the fragments it spreads, so the variables that values may
+    /// use, which are all of them in most operations, are left out.
     /// </remarks>
-    let private variablesWithDefaults (definitions : VariableDefinition list) : IReadOnlyDictionary<string, VariableDefinition> =
+    let private invalidVariablesOf
+        (state : InputValueState)
+        (definitions : VariableDefinition list)
+        : IReadOnlyDictionary<string, VariableErrors> =
         let names = HashSet<string> (StringComparer.Ordinal)
-        let variables = Dictionary<string, VariableDefinition> (StringComparer.Ordinal)
+        let invalidVariables = Dictionary<string, VariableErrors> (StringComparer.Ordinal)
         for definition in definitions do
-            if names.Add definition.VariableName && definition.DefaultValue.IsSome then
-                variables.Add (definition.VariableName, definition)
-        variables
+            if names.Add definition.VariableName then
+                state.TryGetVariableErrors definition
+                |> ValueOption.iter (fun variableErrors -> invalidVariables.Add (definition.VariableName, variableErrors))
+        invalidVariables
 
-    /// The variables that each argument of the field uses, when the values of all the arguments can be coerced apart
-    /// from the variables in them. The arguments that use no variable are left out
-    let private tryGetLiteralUsages (state : InputValueState) (selection : SelectionInfo) =
-        let usages = ResizeArray<IReadOnlyDictionary<string, string>> ()
-        let coercible =
-            selection.Field.Arguments
-            |> List.forall (fun arg ->
-                match selection.InputValues |> Array.vtryFind (fun x -> x.Name = arg.Name) with
-                | ValueSome input ->
-                    match state.TryGetVariableUsages (input.Type, arg.Name, arg.Value) with
-                    | ValueSome used ->
-                        if used.Count > 0 then
-                            usages.Add used
-                        true
-                    | ValueNone -> false
-                | ValueNone -> true
-            )
-        if coercible then ValueSome (usages.ToArray ()) else ValueNone
+    /// The variables that the arguments of the field use, each once however many of the arguments use it
+    let private variablesUsedBy (state : InputValueState) (selection : SelectionInfo) =
+        let names = HashSet<string> (StringComparer.Ordinal)
+        for arg in selection.Field.Arguments do
+            selection.InputValues
+            |> Array.vtryFind (fun x -> x.Name = arg.Name)
+            |> ValueOption.bind (fun input -> state.TryGetUsedVariables (input.Type, arg.Value))
+            |> ValueOption.iter names.UnionWith
+        names
 
     /// <summary>
     /// The input value rule.
@@ -2230,31 +2222,27 @@ module Ast =
     /// </remarks>
     let internal validateInputValues (ctx : ValidationContext) =
         let state = InputValueState ctx.Schema
-        let noVariables = variablesWithDefaults []
         // The literal values of a field are the same in every definition that selects it, so once they pass, only the
-        // default values of the variables that the field uses are left to check in the definitions that follow
-        let literalUsages =
-            Dictionary<struct (Field * string * bool), IReadOnlyDictionary<string, string>[]> (selectedFieldComparer)
-        let checkField (variables : IReadOnlyDictionary<string, VariableDefinition>) (selection : SelectionInfo) =
+        // variables that the field uses are left to check in the definitions that follow
+        let usedVariables = Dictionary<struct (Field * string * bool), HashSet<string>> (selectedFieldComparer)
+        let checkField (invalidVariables : IReadOnlyDictionary<string, VariableErrors>) (selection : SelectionInfo) =
             let field = selectedField selection
-            match literalUsages.TryGetValue field with
-            | true, usages when usages |> Array.forall (defaultValuesAreCoercible state variables) -> Success
+            match usedVariables.TryGetValue field with
+            | true, used when used |> usesNoneOf invalidVariables -> Success
             | _ ->
-                let result = checkInputValue state variables selection
+                let result = checkInputValue state invalidVariables selection
                 if result.IsSuccess then
-                    match tryGetLiteralUsages state selection with
-                    | ValueSome usages -> literalUsages[field] <- usages
-                    | ValueNone -> ()
+                    usedVariables[field] <- variablesUsedBy state selection
                 result
         ctx.Definitions
         |> ValidationResult.collect (fun def ->
-            let struct (variables, selectionSet) =
+            let struct (variableDefinitions, selectionSet) =
                 match def with
-                | OperationDefinitionInfo odef -> struct (variablesWithDefaults odef.Definition.VariableDefinitions, odef.SelectionSet)
-                | FragmentDefinitionInfo fdef -> struct (noVariables, fdef.SelectionSet)
+                | OperationDefinitionInfo odef -> struct (odef.Definition.VariableDefinitions, odef.SelectionSet)
+                | FragmentDefinitionInfo fdef -> struct ([], fdef.SelectionSet)
             // The variables, and so the outcome of the check, are those of one definition
             selectionSet
-            |> ValidationResult.collect (checkOncePerField (checkField variables))
+            |> ValidationResult.collect (checkOncePerField (checkField (invalidVariablesOf state variableDefinitions)))
         )
 
     let rec private getDistinctDirectiveNamesInSelection (path : FieldPath) (selection : Selection) : (FieldPath * Set<string>) list =

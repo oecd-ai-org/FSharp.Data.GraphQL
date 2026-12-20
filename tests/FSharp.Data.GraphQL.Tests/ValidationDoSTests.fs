@@ -1122,6 +1122,31 @@ let ``Fragment type condition rule lists the object types of an interface once``
     Assert.InRange (allocated, 0L, allocationBudget)
 
 [<Fact>]
+let ``Fragment type condition rule compares the object types of two interfaces once`` () =
+    // The interfaces have twenty thousand object types each and share the last one only, so comparing them goes through all of
+    // them: doing it again for each of the fragments takes hundreds of millions of lookups
+    let interfaceType (name : string) =
+        let objectType (objectName : string) =
+            Introspection.IntrospectionTypeRef.Named (Introspection.IntrospectionType.Object (objectName, ValueNone, [||], [||]))
+        let possibleTypes = [|
+            for i in 1..20_000 do
+                objectType $"%s{name}%i{i}"
+            objectType "Both"
+        |]
+        Introspection.IntrospectionType.Interface (name, ValueNone, [||], possibleTypes)
+    let schemaInfo = {
+        SchemaTypes = Map [ for name in [| "First"; "Second" |] -> name, interfaceType name ]
+        QueryType = ValueNone
+        SubscriptionType = ValueNone
+        MutationType = ValueNone
+        Directives = [||]
+    }
+    let fragments = String.Join (" ", Seq.replicate 20_000 "... on Second { __typename }")
+    let context = getValidationContext schemaInfo (Parser.parse $"fragment F on First {{ %s{fragments} }}")
+    let actual = runOnSmallStack quickTimeout (fun () -> validateFragmentSpreadIsPossible context)
+    actual |> equals Success
+
+[<Fact>]
 let ``Field merging compares a field selected under an interface with the fields selected under its object types`` () =
     // A field selected under the interface can be of an object of any of its object types, so it conflicts with the
     // field that Dog selects and with the field that Cat selects, whichever of them comes first, whereas Dog and Cat
@@ -1239,6 +1264,22 @@ let ``Input value rule checks a variable used many times in a value once for eac
     for i in 0..1_999 do
         document.AppendLine $"query Q%i{i}($v: Int = 1) {{ ...B }}" |> ignore
     document.AppendLine $"fragment B on Query {{ values(list: [%s{usages}]) }}"
+    |> ignore
+    let context = getContext (document.ToString ())
+    let struct (actual, allocated) = runIsolated (fun () -> allocatedBy (fun () -> validateInputValues context))
+    actual |> equals Success
+    Assert.InRange (allocated, 0L, allocationBudget)
+
+[<Fact>]
+let ``Input value rule checks a variable that many arguments use once for each operation`` () =
+    // Going through the arguments again takes gigabytes, both for the operations that define the variable without a default
+    // value and for those that define it with a right one
+    let arguments = String.Join (", ", Seq.replicate 4_000 "v: $v")
+    let document = StringBuilder ()
+    for i in 0..1_999 do
+        document.AppendLine $"query Q%i{i}($v: Int) {{ ...B }} query R%i{i}($v: Int = 1) {{ ...B }}"
+        |> ignore
+    document.AppendLine $"fragment B on Query {{ values(%s{arguments}) }}"
     |> ignore
     let context = getContext (document.ToString ())
     let struct (actual, allocated) = runIsolated (fun () -> allocatedBy (fun () -> validateInputValues context))

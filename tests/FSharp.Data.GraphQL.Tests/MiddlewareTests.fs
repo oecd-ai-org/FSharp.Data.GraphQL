@@ -1914,6 +1914,47 @@ let ``Object list filter: Must not read a filter argument of another type as an 
     |> equals [ [ box "A"; box "subjects" ], Equals ({ FieldName = "id"; Value = 2L }, null) ]
 
 [<Fact>]
+let ``Object list filter: Must coerce a literal filter by the type of the argument`` () =
+    // Another type of object list filters may take literals that the type of the middleware rejects, such as an ID
+    let idFilterType = {
+        ObjectListFilterType with
+            Name = "IdFilter"
+            CoerceInput =
+                fun _ input _ ->
+                    match input with
+                    | InlineConstant (IntValue id) -> Ok (Equals ({ FieldName = "id"; Value = id }, null))
+                    | _ ->
+                        Error [
+                            {
+                                new IGQLError with
+                                    member _.Message = $"Expected an ID, but got %A{input}"
+                            }
+                        ]
+    }
+    let buildingType =
+        Define.Object<Building>("Building", [ Define.Field ("id", IntType, (fun _ (building : Building) -> building.Id)) ])
+    let cityType =
+        Define.Object<Root>("City", [ Define.Field ("ids", ListOf IntType, [ Define.Input ("filter", Nullable idFilterType) ], (fun _ _ -> Seq.empty)) ])
+    let queryType =
+        Define.Object<Root>(
+            "Query",
+            [
+                Define.Field ("buildings", ListOf buildingType, (fun _ _ -> Seq.empty))
+                Define.Field ("city", cityType, (fun _ root -> root))
+            ]
+        )
+    let executor = Executor (Schema queryType, [ Define.ObjectListFilterMiddleware<Root, Building>(true) ])
+    let result =
+        executor.AsyncExecute ("{ city { ids(filter: 2) } }", getMockInputContext, { clientId = 1 })
+        |> sync
+    ensureDirect result <| fun _ errors -> empty errors
+    result.Metadata.TryFind<ObjectListFilters>("filters")
+    |> wantValueSome
+    |> Seq.map (fun (KeyValue (path, filter)) -> path, filter)
+    |> List.ofSeq
+    |> equals [ [ box "city"; box "ids" ], Equals ({ FieldName = "id"; Value = 2L }, null) ]
+
+[<Fact>]
 let ``Object list filter: Must return the filter of a subscription field in Metadata`` () =
     // The executor has no arguments on record for the fields of a subscription: they are in the definition of the field
     let buildingType =
