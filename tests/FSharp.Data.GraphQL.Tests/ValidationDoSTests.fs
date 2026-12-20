@@ -794,6 +794,18 @@ let ``Unused variable rule completes quickly for many variables and values`` () 
     |> equals "A variable '$v0' is not used in operation 'Q'. Every variable must be used."
 
 [<Fact>]
+let ``Unused variable rule completes quickly for many fragments when the operation uses most variables itself`` () =
+    // A set keeps the slots of the items removed from it: passing two hundred thousand empty slots for each of a hundred thousand
+    // fragments takes far longer than the timeout
+    let variables = String.Join (" ", Seq.init 200_000 (fun i -> $"$v%i{i}: Int"))
+    let values = String.Join (" ", Seq.init 199_999 (fun i -> $"$v%i{i}"))
+    let spreads = String.Join (" ", Seq.init 100_000 (fun i -> $"...F%i{i}"))
+    let fragments = String.Join (" ", Seq.init 100_000 (fun i -> $"fragment F%i{i} on Query {{ list(x: $v0) }}"))
+    let context = getContext $"query Q(%s{variables}) {{ list(x: [%s{values}]) %s{spreads} }} %s{fragments}"
+    runIsolated (fun () -> validateAllVariablesUsed context |> errorMessages)
+    |> equals [ "A variable '$v199999' is not used in operation 'Q'. Every variable must be used." ]
+
+[<Fact>]
 let ``Unused variable rule finds variables in nested values and fragments`` () =
     let actual =
         getContext

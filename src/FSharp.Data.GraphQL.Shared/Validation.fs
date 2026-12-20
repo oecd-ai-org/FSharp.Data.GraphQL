@@ -1952,6 +1952,7 @@ module Ast =
         let unused = HashSet<string> (StringComparer.Ordinal)
         for definition in variableDefinitions do
             unused.Add definition.VariableName |> ignore
+        let mutable slots = unused.Count
         let struct (used, spreads) = getOwnVariableUsages [] selectionSet
         removeUsed unused used
         let followedFragments = HashSet<string> (StringComparer.Ordinal)
@@ -1961,6 +1962,12 @@ module Ast =
             if followedFragments.Add name then
                 match fragmentUsages name with
                 | ValueSome (struct (fragmentUsed, fragmentSpreads)) ->
+                    // A name that is removed leaves its slot in the set, and enumerating the set passes the empty slots as well: those
+                    // of all the variables that the operation uses itself, for every fragment. The set is therefore compacted once
+                    // most of its slots are empty, which takes less time in total than removing the names did
+                    if unused.Count < slots / 2 then
+                        unused.TrimExcess ()
+                        slots <- unused.Count
                     removeUsed unused fragmentUsed
                     for spread in fragmentSpreads do
                         pendingFragments.Push spread
