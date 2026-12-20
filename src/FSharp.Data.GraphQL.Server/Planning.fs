@@ -51,16 +51,25 @@ let TypeNameMetaFieldDef : FieldDef<obj> =
         typedef = StringType,
         resolve = fun ctx (_:obj) -> ctx.ParentType.Name)
 
-let private tryFindDef (schema: ISchema) (objdef: ObjectDef) (field: Field) : FieldDef option =
-        match field.Name with
-        | "__schema" when Object.ReferenceEquals(schema.Query, objdef) -> Some (upcast SchemaMetaFieldDef)
-        | "__type" when Object.ReferenceEquals(schema.Query, objdef) -> Some (upcast TypeMetaFieldDef)
-        | "__typename" -> Some (upcast TypeNameMetaFieldDef)
-        | fieldName -> objdef.Fields |> Map.tryFind fieldName
+/// The fields of the object types by name, kept while an operation is planned: a type makes a new map every time it is asked for them
+type private FieldDefs = Dictionary<ObjectDef, Map<string, FieldDef>>
 
-let private objectInfo (ctx: PlanningContext) (parentDef: ObjectDef) field includer =
-    match tryFindDef ctx.Schema parentDef field with
-    | Some fdef ->
+let private tryFindDef (schema: ISchema) (fieldDefs : FieldDefs) (objdef: ObjectDef) (field: Field) : FieldDef voption =
+        match field.Name with
+        | "__schema" when Object.ReferenceEquals(schema.Query, objdef) -> ValueSome (upcast SchemaMetaFieldDef)
+        | "__type" when Object.ReferenceEquals(schema.Query, objdef) -> ValueSome (upcast TypeMetaFieldDef)
+        | "__typename" -> ValueSome (upcast TypeNameMetaFieldDef)
+        | fieldName ->
+            match fieldDefs.TryGetValue objdef with
+            | true, fields -> fields |> Map.vtryFind fieldName
+            | false, _ ->
+                let fields = objdef.Fields
+                fieldDefs.Add (objdef, fields)
+                fields |> Map.vtryFind fieldName
+
+let private objectInfo (ctx: PlanningContext) (fieldDefs : FieldDefs) (parentDef: ObjectDef) field includer =
+    match tryFindDef ctx.Schema fieldDefs parentDef field with
+    | ValueSome fdef ->
         { Identifier = field.AliasOrName
           Kind = ResolveValue
           ParentDef = parentDef
@@ -78,7 +87,7 @@ let private objectInfo (ctx: PlanningContext) (parentDef: ObjectDef) field inclu
           Ast = field
           Include = includer
           IsNullable = false }
-    | None ->
+    | ValueNone ->
         Debug.Fail "Must be prevented by validation"
         raise (MalformedGQLQueryException $"No field '%s{field.Name}' was defined in object definition '%s{parentDef.Name}'")
 
@@ -86,9 +95,16 @@ let private objectInfo (ctx: PlanningContext) (parentDef: ObjectDef) field inclu
 let private noTypeFields = ResolveAbstraction Map.empty
 
 /// The plan of the field selected on a value of an abstract type, for the values of the object type, when that type has the field
-let private abstractionInfo (ctx : PlanningContext) (parentDef : OutputDef) (objectDef : ObjectDef) (field : Field) (includer : Includer) =
-    tryFindDef ctx.Schema objectDef field
-    |> Option.map (fun definition ->
+let private abstractionInfo
+    (ctx : PlanningContext)
+    (fieldDefs : FieldDefs)
+    (parentDef : OutputDef)
+    (objectDef : ObjectDef)
+    (field : Field)
+    (includer : Includer)
+    =
+    tryFindDef ctx.Schema fieldDefs objectDef field
+    |> ValueOption.map (fun definition ->
         { Identifier = field.AliasOrName
           ParentDef = parentDef
           ReturnDef = definition.TypeDef
@@ -206,15 +222,9 @@ let private kindName (kind : ExecutionInfoKind) =
     | ResolveLive _ -> nameof ResolveLive
     | ResolveDeferredFragment _ -> nameof ResolveDeferredFragment
 
-let private isDeferredFragment (field : ExecutionInfo) =
-    match field.Kind with
-    | ResolveDeferredFragment _ -> true
-    | _ -> false
+let private isDeferredFragment (field : ExecutionInfo) = field.Kind.IsResolveDeferredFragment
 
-let private isLive (field : ExecutionInfo) =
-    match field.Kind with
-    | ResolveLive _ -> true
-    | _ -> false
+let private isLive (field : ExecutionInfo) = field.Kind.IsResolveLive
 
 /// The plan of the field without its delivery: a deferred, streamed or live field wraps the plan of the same field delivered with its object
 let private withoutDelivery (field : ExecutionInfo) =
@@ -300,14 +310,6 @@ let private kindListComparer =
 /// Whether all the items are the first one, compared by reference
 let private areAllSame (first : 'Item) (items : 'Item list) =
     items |> List.forall (fun item -> obj.ReferenceEquals (item, first))
-
-/// The mapped items, or the list itself when the mapping returns every item as it is
-let private mapUnlessSame (mapping : 'Item -> 'Item) (items : 'Item list) =
-    let mapped = items |> List.map mapping
-    if List.forall2 (fun (item : 'Item) (mappedItem : 'Item) -> obj.ReferenceEquals (item, mappedItem)) items mapped then
-        items
-    else
-        mapped
 
 /// <summary>
 /// Raised when a plan would hold more fields than a <see cref="PlanBudget"/> allows.
@@ -440,20 +442,17 @@ type internal PlanMerger
                         |> this.MergeLists
                         |> SelectFields
                     | ResolveAbstraction _ ->
-                        let typeFields =
-                            kinds
-                            |> List.map (function
-                                | ResolveAbstraction typeFields -> typeFields
-                                | other -> cannotMerge other
-                            )
                         // Each plan is read once and its fields are collected by type, in the order of the plans: looking every
                         // type up in every plan again takes time proportional to the number of plans times the number of types
                         let listsByType = Dictionary<string, ResizeArray<ExecutionInfo list>> (StringComparer.Ordinal)
-                        for fieldsByType in typeFields do
-                            for KeyValue (typeName, fields) in fieldsByType do
-                                match listsByType.TryGetValue typeName with
-                                | true, lists -> lists.Add fields
-                                | false, _ -> listsByType.Add (typeName, ResizeArray [ fields ])
+                        for kind in kinds do
+                            match kind with
+                            | ResolveAbstraction typeFields ->
+                                for KeyValue (typeName, fields) in typeFields do
+                                    match listsByType.TryGetValue typeName with
+                                    | true, lists -> lists.Add fields
+                                    | false, _ -> listsByType.Add (typeName, ResizeArray [ fields ])
+                            | other -> cannotMerge other
                         listsByType
                         |> Seq.map (fun (KeyValue (typeName, lists)) -> typeName, this.MergeLists (List.ofSeq lists))
                         |> Map.ofSeq
@@ -612,8 +611,22 @@ let internal applyVariables (variables : ImmutableDictionary<string, obj>) (fiel
             conditions.Add (condition, value)
             value
 
+    let withoutCondition (field : ExecutionInfo) =
+        if obj.ReferenceEquals (field.Include, alwaysIncluded) then
+            field
+        else
+            { field with Include = alwaysIncluded }
+
+    /// The fields that the conditions leave of an object without deferred fragments
+    let selectFields (fields : ExecutionInfo list) =
+        let selected = PlannedFields merger
+        for field in fields do
+            if holds field.Include then
+                selected.Merge (withoutCondition field)
+        selected.ToList ()
+
     /// The fields of an object, and those of each of its deferred fragments, that the conditions leave
-    let select (fields : ExecutionInfo list) =
+    let selectWithDeferredFragments (fields : ExecutionInfo list) =
         let ofObject = Delivery (merger, ValueNone)
         let deferredFragments = HashSet<string> (StringComparer.Ordinal)
         let remaining = Queue<struct (Delivery * ExecutionInfo list)> ()
@@ -627,8 +640,7 @@ let internal applyVariables (variables : ImmutableDictionary<string, obj>) (fiel
                     | ResolveDeferredFragment (_, _, _, fragmentFields) ->
                         if delivery.TryInline field then
                             addTo delivery fragmentFields
-                    | _ when obj.ReferenceEquals (field.Include, alwaysIncluded) -> delivery.Add field
-                    | _ -> delivery.Add { field with Include = alwaysIncluded }
+                    | _ -> delivery.Add (withoutCondition field)
         remaining.Enqueue (struct (ofObject, fields))
         // A deferred fragment is gone through only after everything that is delivered before it, which takes its fields out of
         // it, and after the deferred fragments that stand closer to the object, which are the ones to hold a fragment that
@@ -643,8 +655,17 @@ let internal applyVariables (variables : ImmutableDictionary<string, obj>) (fiel
         && not (isDeferredFragment field)
 
     let rec applyToSelectionSet (fields : ExecutionInfo list) : ExecutionInfo list =
-        let selected = if fields |> List.forall isUnconditional then fields else select fields
-        selected |> mapUnlessSame applyToField
+        if fields |> List.forall isUnconditional then applyToFields fields
+        elif fields |> List.exists isDeferredFragment then applyToFields (selectWithDeferredFragments fields)
+        else applyToFields (selectFields fields)
+    /// The fields with the variables applied to what is under them, the list itself when they change nothing there, as in most
+    /// requests: the list is not copied to find that out, and what is applied to a field is remembered
+    and applyToFields (fields : ExecutionInfo list) : ExecutionInfo list =
+        if areUnchanged fields then fields else [ for field in fields -> applyToField field ]
+    and areUnchanged (fields : ExecutionInfo list) : bool =
+        match fields with
+        | [] -> true
+        | field :: later -> obj.ReferenceEquals (applyToField field, field) && areUnchanged later
     and applyToField (field : ExecutionInfo) : ExecutionInfo =
         let kind = applyToKind field.Kind
         if obj.ReferenceEquals (kind, field.Kind) then field else { field with Kind = kind }
@@ -660,16 +681,15 @@ let internal applyVariables (variables : ImmutableDictionary<string, obj>) (fiel
                     if obj.ReferenceEquals (applied, fields) then kind else SelectFields applied
                 | ResolveAbstraction typeFields ->
                     // A type whose selections are all excluded stays in the plan, as its values are still selected
-                    let applied =
+                    if typeFields |> Map.forall (fun _ fields -> fields |> List.forall isUnconditional && areUnchanged fields) then
+                        kind
+                    else
                         typeFields
                         |> Map.map (fun _ fields -> applyToSelectionSet fields)
-                    let isSame =
-                        (applied, typeFields)
-                        ||> Seq.forall2 (fun (KeyValue (_, applied)) (KeyValue (_, fields)) -> obj.ReferenceEquals (applied, fields))
-                    if isSame then kind else ResolveAbstraction applied
+                        |> ResolveAbstraction
                 // The conditions of a deferred fragment and of its fields are applied with those of the object that holds it
                 | ResolveDeferredFragment (label, fragmentId, enabled, fields) ->
-                    let applied = fields |> mapUnlessSame applyToField
+                    let applied = applyToFields fields
                     if obj.ReferenceEquals (applied, fields) then
                         kind
                     else
@@ -692,6 +712,13 @@ let internal applyVariables (variables : ImmutableDictionary<string, obj>) (fiel
         | _ -> Error (errors |> Seq.distinctBy _.Message |> List.ofSeq)
     with :? PlanTooLargeException as ex ->
         Error [ ex :> IGQLError ]
+
+/// The object types that the condition holds for, the array itself when it holds for all of them, as it does for most fragments
+let private filterObjectDefs (condition : ObjectDef -> bool) (objectDefs : ObjectDef[]) =
+    if objectDefs |> Array.forall condition then
+        objectDefs
+    else
+        objectDefs |> Array.filter condition
 
 /// <summary>
 /// The state of planning one operation: the fragments of the document by name, the conditions built so far, the plans
@@ -739,6 +766,31 @@ type private PlanState
             possibleTypeNames.Add (typeName, names)
             names
 
+    /// The includer restricted further by a directive, which includes the selection when its condition has the given value
+    let restrict (includer : Includer) (directive : Directive) (includedWhen : bool) : Includer =
+        match directive.If.Value with
+        // What is excluded already stays excluded
+        | _ when obj.ReferenceEquals (includer, neverIncluded) -> includer
+        | VariableName variableName ->
+            let key = struct (directive.Name, variableName, includer)
+            match includers.TryGetValue key with
+            | true, restricted -> restricted
+            | false, _ ->
+                let condition = conditionOfVariable directive.Name variableName
+                let restricted : Includer =
+                    fun variables ->
+                        match includer variables with
+                        | Ok true -> condition variables |> Result.map (fun value -> value = includedWhen)
+                        // What is excluded already stays excluded, so the variable is not looked at: it may be null
+                        | excludedOrError -> excludedOrError
+                includers.Add (key, restricted)
+                restricted
+        | literal ->
+            match coerceBoolInput (InlineConstant literal) with
+            | Ok value when value = includedWhen -> includer
+            | Ok _ -> neverIncluded
+            | error -> fun _ -> error
+
     member _.Context = ctx
 
     /// <summary>
@@ -752,9 +804,9 @@ type private PlanState
             match ctx.Schema.TryFindType typeName with
             | ValueSome (Abstract abstractDef) ->
                 let possibleNames = getPossibleTypeNames typeName abstractDef
-                struct (abstractDef :?> OutputDef, objectDefs |> Array.filter (fun objectDef -> possibleNames.Contains objectDef.Name))
+                struct (abstractDef :?> OutputDef, objectDefs |> filterObjectDefs (fun objectDef -> possibleNames.Contains objectDef.Name))
             // An object type that the value cannot be of leaves no object types, so the fragment selects nothing
-            | _ -> struct (parentDef, objectDefs |> Array.filter (fun objectDef -> objectDef.Name = typeName))
+            | _ -> struct (parentDef, objectDefs |> filterObjectDefs (fun objectDef -> objectDef.Name = typeName))
 
     /// The fragment definition with the name
     member _.TryFindFragment (name : string) =
@@ -779,36 +831,14 @@ type private PlanState
     /// and parent includer, wherever the directives stand.
     /// </summary>
     member _.GetIncluder (directives : Directive list, parentIncluder : Includer) : Includer =
-        let restrict (includer : Includer) (directive : Directive) (includedWhen : bool) : Includer =
-            match directive.If.Value with
-            // What is excluded already stays excluded
-            | _ when obj.ReferenceEquals (includer, neverIncluded) -> includer
-            | VariableName variableName ->
-                let key = struct (directive.Name, variableName, includer)
-                match includers.TryGetValue key with
-                | true, restricted -> restricted
-                | false, _ ->
-                    let condition = conditionOfVariable directive.Name variableName
-                    let restricted : Includer =
-                        fun variables ->
-                            match includer variables with
-                            | Ok true -> condition variables |> Result.map (fun value -> value = includedWhen)
-                            // What is excluded already stays excluded, so the variable is not looked at: it may be null
-                            | excludedOrError -> excludedOrError
-                    includers.Add (key, restricted)
-                    restricted
-            | literal ->
-                match coerceBoolInput (InlineConstant literal) with
-                | Ok value when value = includedWhen -> includer
-                | Ok _ -> neverIncluded
-                | error -> fun _ -> error
-        (parentIncluder, directives)
-        ||> List.fold (fun includer directive ->
+        // A loop instead of a fold, which would make a closure for every selection, though few have directives
+        let mutable includer = parentIncluder
+        for directive in directives do
             match directive.Name with
-            | "skip" -> restrict includer directive false
-            | "include" -> restrict includer directive true
-            | _ -> includer
-        )
+            | "skip" -> includer <- restrict includer directive false
+            | "include" -> includer <- restrict includer directive true
+            | _ -> ()
+        includer
 
     /// <summary>
     /// The condition that the <c>@defer</c> directive of a fragment is enabled under, the same instance for the same variable.
@@ -830,6 +860,9 @@ type private PlanState
                 condition
         | _ -> alwaysIncluded
 
+    /// The fields of the object types that were asked for so far
+    member val FieldDefs = FieldDefs (HashIdentity.Reference)
+
     /// The plans of the selection sets of fields, as their execution kinds
     member val PlannedSelections = Dictionary<struct (Field * OutputDef), ExecutionInfoKind> (referencePairComparer ())
 
@@ -843,7 +876,7 @@ type private SelectionScope = {
     /// The field that the selection set belongs to.
     Owner : ExecutionInfo
     /// Creates the plan of a field selected on a type for the values of one of the object types, when that type has the field.
-    CreateInfo : OutputDef -> ObjectDef -> Field -> Includer -> ExecutionInfo option
+    CreateInfo : OutputDef -> ObjectDef -> Field -> Includer -> ExecutionInfo voption
     /// <summary>
     /// The fields of the deferred fragments by object type, for each fragment and the type that it selects on.
     /// </summary>
@@ -872,6 +905,12 @@ let private directiveLabel (directive : Directive) =
         match argument.Value with
         | StringValue label -> ValueSome label
         | _ -> ValueNone)
+
+/// The fields planned for the object type, none when nothing is selected for it
+let private plannedFieldsOf (objectDef : ObjectDef) (typeFields : Dictionary<string, PlannedFields>) =
+    match typeFields.TryGetValue objectDef.Name with
+    | true, fields -> fields.ToList ()
+    | false, _ -> []
 
 let rec private plan (state : PlanState) (info : ExecutionInfo) : ExecutionInfo =
     match info.ReturnDef with
@@ -930,16 +969,15 @@ and private planSelectionSet (state : PlanState) (owner : ExecutionInfo) (select
     match owner.ReturnDef with
     | Abstract abstractDef ->
         ctx.Schema.GetPossibleTypes abstractDef
-        |> planWith (abstractionInfo ctx)
+        |> planWith (abstractionInfo ctx state.FieldDefs)
+        |> Seq.map (fun (KeyValue (typeName, fields)) -> typeName, fields.ToList ())
+        |> Map.ofSeq
         |> ResolveAbstraction
     | returnDef ->
         let objectDef : ObjectDef = downcast returnDef
-        let typeFields =
-            [| objectDef |]
-            |> planWith (fun _ objectDef field includer -> Some (objectInfo ctx objectDef field includer))
-        typeFields
-        |> Map.vtryFind objectDef.Name
-        |> ValueOption.defaultValue []
+        [| objectDef |]
+        |> planWith (fun _ objectDef field includer -> ValueSome (objectInfo ctx state.FieldDefs objectDef field includer))
+        |> plannedFieldsOf objectDef
         |> SelectFields
 
 /// <summary>
@@ -963,7 +1001,7 @@ and private planFields
     (parentDef : OutputDef)
     (objectDefs : ObjectDef[])
     (selectionSet : Selection list)
-    : Map<string, ExecutionInfo list> =
+    : Dictionary<string, PlannedFields> =
     let typeFields = Dictionary<string, PlannedFields> (StringComparer.Ordinal)
     let fieldsOfType (objectDef : ObjectDef) =
         match typeFields.TryGetValue objectDef.Name with
@@ -976,22 +1014,21 @@ and private planFields
     /// The object types that the fragment was not spread for under the conditions before
     let visitSpread (fragment : FragmentDefinition) (includer : Includer) (objectDefs : ObjectDef[]) =
         let spread = struct (fragment, includer)
-        let visitedDefs =
-            match spreads.TryGetValue spread with
-            | true, visitedDefs -> visitedDefs
-            | false, _ ->
-                let visitedDefs = HashSet<ObjectDef> (HashIdentity.Reference)
-                spreads.Add (spread, visitedDefs)
-                visitedDefs
-        objectDefs |> Array.filter visitedDefs.Add
+        match spreads.TryGetValue spread with
+        | true, visitedDefs -> objectDefs |> Array.filter visitedDefs.Add
+        | false, _ ->
+            // The first spread is for all of them
+            spreads.Add (spread, HashSet<ObjectDef> (objectDefs, HashIdentity.Reference))
+            objectDefs
     let rec collect (parentIncluder : Includer) (parentDef : OutputDef) (objectDefs : ObjectDef[]) (selectionSet : Selection list) =
         for selection in selectionSet do
             let includer = state.GetIncluder (selection.Directives, parentIncluder)
             match selection with
             | Field field ->
                 for objectDef in objectDefs do
-                    scope.CreateInfo parentDef objectDef field includer
-                    |> Option.iter (fun info -> planField state info |> (fieldsOfType objectDef).Merge)
+                    match scope.CreateInfo parentDef objectDef field includer with
+                    | ValueSome info -> (fieldsOfType objectDef).Merge (planField state info)
+                    | ValueNone -> ()
             | FragmentSpread spread ->
                 match state.TryFindFragment spread.Name with
                 | ValueSome fragment -> collectFragment includer parentDef objectDefs spread.Directives fragment
@@ -1013,6 +1050,8 @@ and private planFields
         | _ when objectDefs.Length = 0 -> ()
         | ValueSome directive ->
             let fragmentId = state.GetFragmentId fragment
+            let identifier = deferredFragmentIdentifier fragmentId
+            let label = directiveLabel directive
             let enabled = state.GetDeferCondition directive
             let fieldsByType = planDeferredFragment state scope parentDef objectDefs fragment
             for objectDef in objectDefs do
@@ -1023,9 +1062,9 @@ and private planFields
                 | fields ->
                     (fieldsOfType objectDef).Merge {
                         scope.Owner with
-                            Identifier = deferredFragmentIdentifier fragmentId
+                            Identifier = identifier
                             Include = includer
-                            Kind = ResolveDeferredFragment (directiveLabel directive, fragmentId, enabled, fields)
+                            Kind = ResolveDeferredFragment (label, fragmentId, enabled, fields)
                     }
         | ValueNone ->
             let objectDefs =
@@ -1036,8 +1075,6 @@ and private planFields
                 collect includer parentDef objectDefs fragment.SelectionSet
     collect alwaysIncluded parentDef objectDefs selectionSet
     typeFields
-    |> Seq.map (fun (KeyValue (typeName, fields)) -> typeName, fields.ToList ())
-    |> Map.ofSeq
 
 /// <summary>
 /// The fields that a deferred fragment on <paramref name="parentDef"/> selects for each of the object types, and for those that it
@@ -1058,16 +1095,12 @@ and private planDeferredFragment
             let fieldsByType = Dictionary<ObjectDef, ExecutionInfo list> (HashIdentity.Reference)
             scope.DeferredFragments.Add (key, fieldsByType)
             fieldsByType
-    match objectDefs |> Array.filter (fun objectDef -> not (fieldsByType.ContainsKey objectDef)) with
+    match objectDefs |> filterObjectDefs (fun objectDef -> not (fieldsByType.ContainsKey objectDef)) with
     | [||] -> ()
     | newDefs ->
         let typeFields = planFields state scope parentDef newDefs fragment.SelectionSet
         for objectDef in newDefs do
-            let fields =
-                typeFields
-                |> Map.vtryFind objectDef.Name
-                |> ValueOption.defaultValue []
-            fieldsByType.Add (objectDef, fields)
+            fieldsByType.Add (objectDef, typeFields |> plannedFieldsOf objectDef)
     fieldsByType
 
 let private planVariables (schema: ISchema) (operation: OperationDefinition) =

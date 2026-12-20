@@ -874,13 +874,6 @@ and executeObjectFields
 
     // A deferred fragment stands among the fields of the object; it contributes nothing to the object's own value
     // and is delivered afterwards, its fields resolved together against the same object
-    let ownFields, deferredFragments =
-        fields
-        |> List.partition (fun field ->
-            match field.Kind with
-            | ResolveDeferredFragment _ -> false
-            | _ -> true)
-
     let executeDeferredFragment (deferred : IObservable<GQLDeferredResponseContent> voption) (fragment : ExecutionInfo) =
         match fragment.Kind with
         | ResolveDeferredFragment (label, fragmentId, _, fragmentFields) ->
@@ -892,15 +885,17 @@ and executeObjectFields
             | ValueNone -> ValueSome events
         | _ -> deferred
 
+    // The fields are the same list for every object of a response that has this selection set, so it is not copied here
     let! res =
-        ownFields
+        fields
+        |> Seq.filter (fun field -> not field.Kind.IsResolveDeferredFragment)
         |> Seq.map executeField
         |> Seq.toArray
         |> collectFields Parallel
     match res with
     | Error errs -> return Error errs
     | Ok (kvps, nested, errs) ->
-        let deferred = deferredFragments |> List.fold executeDeferredFragment nested
+        let deferred = fields |> List.fold executeDeferredFragment nested
         return Ok (KeyValuePair (objName, box <| NameValueLookup (kvps)), deferred, errs)
 }
 
@@ -1069,9 +1064,9 @@ let private executeSubscription
     = result {
     // Subscription queries can only have one root field, which `@skip`/`@include` may exclude
     let! nameOrAlias, info =
-        resultSet
-        |> Seq.vtryHead
-        |> Result.requireValueSome [ GQLMessageException "A subscription operation must select exactly one root field, but `@skip` or `@include` excludes it." :> IGQLError ]
+        match resultSet with
+        | [||] -> Error [ GQLMessageException "A subscription operation must select exactly one root field, but `@skip` or `@include` excludes it." :> IGQLError ]
+        | _ -> Ok resultSet[0]
     let subDef = info.Definition :?> SubscriptionFieldDef
     let! args = getArgumentValues subDef.Args info.Ast.Arguments inputContext ctx.Variables
     let returnType = subDef.OutputTypeDef

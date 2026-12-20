@@ -122,7 +122,12 @@ type Executor<'Root>(schema: ISchema<'Root>, middlewares : IExecutorMiddleware s
                     let executionCtx =
                         { Schema = schema
                           RootValue = root
-                          ExecutionPlan = { executionPlan with Fields = fields }
+                          ExecutionPlan =
+                            // Most requests have no variable that changes the fields
+                            if obj.ReferenceEquals (fields, executionPlan.Fields) then
+                                executionPlan
+                            else
+                                { executionPlan with Fields = fields }
                           GetInputContext = getInputContext
                           Variables = variables
                           Errors = errors
