@@ -32,17 +32,17 @@ let ``Operation name uniqueness reports each duplicated name once in definition 
         |> validateOperationNameUniqueness
     actual
     |> errorMessages
-    |> equals [
+    |> equals [|
         "Operation 'B' has 3 definitions. Each operation name must be unique."
         "Operation 'A' has 2 definitions. Each operation name must be unique."
-    ]
+    |]
 
 [<Fact>]
 let ``Variable uniqueness compares the names of variables and not their types and default values`` () =
     getContext "query($a: Int, $b: Int, $a: String, $a: Int = 1) { hello }"
     |> validateVariableUniqueness
     |> errorMessages
-    |> equals [ "A variable '$a' is declared 3 times in the operation. Variables must be unique in their operations." ]
+    |> equals [| "A variable '$a' is declared 3 times in the operation. Variables must be unique in their operations." |]
 
 [<Fact>]
 let ``Variable uniqueness of many variables with the same hash code completes quickly`` () =
@@ -51,7 +51,7 @@ let ``Variable uniqueness of many variables with the same hash code completes qu
     let definitions = String.Join (", ", Seq.init 10_000 (fun i -> $"$v: [Int] = [%i{i}, %s{tail}]"))
     let context = getContext $"query(%s{definitions}) {{ list(x: $v) }}"
     runIsolated (fun () -> validateVariableUniqueness context |> errorMessages)
-    |> equals [ "A variable '$v' is declared 10000 times in the operation. Variables must be unique in their operations." ]
+    |> equals [| "A variable '$v' is declared 10000 times in the operation. Variables must be unique in their operations." |]
 
 [<Fact>]
 let ``Unused variable rule completes quickly for many variables and values`` () =
@@ -60,9 +60,9 @@ let ``Unused variable rule completes quickly for many variables and values`` () 
     let values = String.Join (", ", Seq.init 100_000 string)
     let context = getContext $"query Q(%s{variables}) {{ a(list: [%s{values}]) }}"
     let errors = runIsolated (fun () -> validateAllVariablesUsed context |> errorMessages)
-    errors |> List.length |> equals 20_000
+    errors |> Array.length |> equals 20_000
     errors
-    |> List.head
+    |> Array.head
     |> equals "A variable '$v0' is not used in operation 'Q'. Every variable must be used."
 
 [<Fact>]
@@ -75,7 +75,7 @@ let ``Unused variable rule completes quickly for many fragments when the operati
     let fragments = String.Join (" ", Seq.init 100_000 (fun i -> $"fragment F%i{i} on Query {{ list(x: $v0) }}"))
     let context = getContext $"query Q(%s{variables}) {{ list(x: [%s{values}]) %s{spreads} }} %s{fragments}"
     runIsolated (fun () -> validateAllVariablesUsed context |> errorMessages)
-    |> equals [ "A variable '$v199999' is not used in operation 'Q'. Every variable must be used." ]
+    |> equals [| "A variable '$v199999' is not used in operation 'Q'. Every variable must be used." |]
 
 [<Fact>]
 let ``Unused variable rule finds variables in nested values and fragments`` () =
@@ -89,7 +89,7 @@ fragment F on Query { b(value: $inFragment) ...F }"""
         |> validateAllVariablesUsed
     actual
     |> errorMessages
-    |> equals [ "A variable '$unused' is not used in operation 'Q'. Every variable must be used." ]
+    |> equals [| "A variable '$unused' is not used in operation 'Q'. Every variable must be used." |]
 
 [<Fact>]
 let ``Unused variable rule counts the variables of the directives of the operation`` () =
@@ -100,4 +100,4 @@ let ``Unused variable rule counts the variables of the directives of the operati
         |> validateAllVariablesUsed
     actual
     |> errorMessages
-    |> equals [ "A variable '$unused' is not used in operation 'Q'. Every variable must be used." ]
+    |> equals [| "A variable '$unused' is not used in operation 'Q'. Every variable must be used." |]

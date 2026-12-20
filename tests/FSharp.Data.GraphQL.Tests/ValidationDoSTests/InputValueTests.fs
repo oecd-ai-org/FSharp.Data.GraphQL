@@ -26,7 +26,7 @@ let private canNotCoerce name =
 let ``Validation checks the field of a fragment against the variables of each operation spreading it`` () =
     validate """query A($v: Int) { ...F } query B($v: Int = "text") { ...F } fragment F on Query { list(x: [$v]) }"""
     |> errorMessages
-    |> equals [ canNotCoerce "x" ]
+    |> equals [| canNotCoerce "x" |]
 
 [<Fact>]
 let ``Validation of a list argument selected by many operations checks its literals once`` () =
@@ -45,12 +45,12 @@ let private nonConstantDefault (variable : string) =
 [<Fact>]
 let ``Validation of a variable default that refers to its own variable terminates`` () =
     runIsolated (fun () -> validate "query($a: Int = $a) { list(x: [$a]) }" |> errorMessages)
-    |> equals [ nonConstantDefault "a" ]
+    |> equals [| nonConstantDefault "a" |]
 
 [<Fact>]
 let ``Validation of variable defaults that refer to each other terminates`` () =
     runIsolated (fun () -> validate "query($a: Int = $b, $b: Int = $a) { list(x: [$a, $b]) }" |> errorMessages)
-    |> equals [ nonConstantDefault "a"; nonConstantDefault "b" ]
+    |> equals [| nonConstantDefault "a"; nonConstantDefault "b" |]
 
 [<Theory>]
 // Only a directive uses the variable, which no field argument takes, so nothing but its definition can reveal the default
@@ -58,7 +58,7 @@ let ``Validation of variable defaults that refer to each other terminates`` () =
 [<InlineData("query Q($a: Int, $b: [Int!] = [1, $a]) { list(x: $b) other: list(x: [$a]) }", "A variable '$b' in operation 'Q' has a default value that refers to a variable. A default value must be a constant.")>]
 [<InlineData("query($a: String, $i: Item = { name: $a }) { items(x: [$i]) other: items(x: [{ name: $a }]) }", "A variable '$i' has a default value that refers to a variable. A default value must be a constant.")>]
 let ``Validation rejects the default of a variable that refers to a variable however it is used`` (document : string) (message : string) =
-    validate document |> errorMessages |> equals [ message ]
+    validate document |> errorMessages |> equals [| message |]
 
 [<Fact>]
 let ``Validation reports the errors of a variable default that has more of them than the limit`` () =
@@ -66,11 +66,11 @@ let ``Validation reports the errors of a variable default that has more of them 
     let items = String.Join (", ", Seq.replicate (DocumentLimitsDefaults.MaxValidationErrors + 50) "\"x\"")
     let errors = validate $"query($v: [Int!] = [%s{items}]) {{ list(x: $v) }}" |> errorMessages
     errors
-    |> List.length
+    |> Array.length
     |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
-    errors |> List.head |> equals (canNotCoerce "x")
+    errors |> Array.head |> equals (canNotCoerce "x")
     errors
-    |> List.last
+    |> Array.last
     |> equals "Too many validation errors, error limit reached. Validation aborted."
 
 [<Fact>]
@@ -79,11 +79,11 @@ let ``Validation reports the errors of the literals of a field that has more of 
     let items = String.Join (", ", Seq.replicate (DocumentLimitsDefaults.MaxValidationErrors + 50) "\"x\"")
     let errors = validate $"{{ list(x: [%s{items}]) }}" |> errorMessages
     errors
-    |> List.length
+    |> Array.length
     |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
-    errors |> List.head |> equals (canNotCoerce "x")
+    errors |> Array.head |> equals (canNotCoerce "x")
     errors
-    |> List.last
+    |> Array.last
     |> equals "Too many validation errors, error limit reached. Validation aborted."
 
 [<Fact>]
@@ -97,7 +97,7 @@ let ``Invalid defaults of variables are told from the valid ones by their first 
         runIsolated (fun () -> allocatedBy (fun () -> validateDocument introspectionSchema document))
     result
     |> errorMessages
-    |> List.length
+    |> Array.length
     |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
     Assert.InRange (allocated, 0L, allocationBudget)
 
@@ -109,10 +109,10 @@ let ``Invalid default of a variable is checked once however many fields take the
     let document = Parser.parse $"query($v: [Item!] = [%s{objects}, {{ name: 1 }}]) {{ %s{fields} }}"
     let struct (result, allocated) =
         runIsolated (fun () -> allocatedBy (fun () -> validateDocument introspectionSchema document))
-    result |> errorMessages |> List.distinct |> equals [ canNotCoerce "name" ]
+    result |> errorMessages |> Array.distinct |> equals [| canNotCoerce "name" |]
     // Each field reports the error under its own path
     match result with
-    | ValidationError errors -> errors |> List.map _.Path |> List.distinct |> List.length |> equals 100
+    | ValidationError errors -> errors |> Seq.map _.Path |> Seq.distinct |> Seq.length |> equals 100
     | Success -> fail "Expected validation errors, but the document is valid."
     Assert.InRange (allocated, 0L, allocationBudget)
 
@@ -147,7 +147,7 @@ let ``Invalid variable defaults do not check the literals of a shared field agai
     let context = getContext $"%s{operations} fragment F on Query {{ items(x: [%s{items}, $v]) }}"
     let struct (result, allocated) =
         runIsolated (fun () -> allocatedBy (fun () -> validateInputValues context))
-    result |> errorMessages |> List.length |> equals 1_000
+    result |> errorMessages |> Array.length |> equals 1_000
     Assert.InRange (allocated, 0L, allocationBudget)
 
 [<Fact>]
