@@ -77,7 +77,7 @@ let runIsolated (f : unit -> 'T) : 'T =
 
 let errorMessages (result : ValidationResult<GQLProblemDetails>) =
     match result with
-    | ValidationError errors -> errors |> List.map _.Message
+    | ValidationError errors -> [| for error in errors -> error.Message |]
     | Success ->
         fail "Expected validation errors, but the document is valid."
-        []
+        [||]

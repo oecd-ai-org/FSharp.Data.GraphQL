@@ -23,7 +23,9 @@ let private cyclicReference name = $"Fragment '%s{name}' is making a cyclic refe
 /// wrapping and the ring is within the document limits, yet following its spreads reaches size * nesting levels.
 /// </remarks>
 let private fragmentRing (operation : string) (typeName : string) (size : int) (nesting : int) =
-    let document = StringBuilder ()
+    // About the size of the document, which spares the builder the growing: the opening and the spread of a fragment, and
+    // the inline fragment with its closing brace for each level of nesting
+    let document = StringBuilder (operation.Length + size * (nesting * (typeName.Length + 12) + typeName.Length + 32))
     document.AppendLine operation |> ignore
     for i in 0 .. size - 1 do
         document.Append $"fragment F%i{i} on %s{typeName} {{ " |> ignore
@@ -63,9 +65,9 @@ let ``Subscription root field rule counts fields selected before a fragment spre
         |> validateSubscriptionSingleRootField
     actual
     |> errorMessages
-    |> equals [
+    |> equals [|
         "Subscription operations should have only one root field. Operation 'S' has 2 fields (second, first)."
-    ]
+    |]
 
 [<Fact>]
 let ``Subscription root field rule collects a fragment spread twice only once`` () =
@@ -89,14 +91,14 @@ let ``Subscription root field rule does not overflow the stack on a ring of deep
         )
     // The rule follows the spreads of the operation even when the cycle makes it invalid
     errors
-    |> equals [ for i in 0 .. size - 1 -> cyclicReference $"F%i{i}" ]
+    |> equals [| for i in 0 .. size - 1 -> cyclicReference $"F%i{i}" |]
 
 [<Fact>]
 let ``Validation reports no field without a selection set for one that only spreads a cycle`` () =
     // The spread of a fragment that forms a cycle is not inlined, so the inlined selection set of `me` is empty
     validate "{ me { ...F } } fragment F on User { id ...F }"
     |> errorMessages
-    |> equals [ cyclicReference "F" ]
+    |> equals [| cyclicReference "F" |]
 
 [<Fact>]
 let ``Executor rejects a cyclic fragment in an unselected subscription instead of crashing`` () =
@@ -114,27 +116,30 @@ let ``Fragment cycle rule reports only the fragments of the cycle`` () =
     let actual =
         getContext "{ a } fragment X on Query { ...A } fragment A on Query { ...A }"
         |> validateFragmentsMustNotFormCycles
-    actual |> errorMessages |> equals [ cyclicReference "A" ]
+    actual |> errorMessages |> equals [| cyclicReference "A" |]
 
 [<Fact>]
 let ``Validation of a cyclic fragment bomb completes quickly`` () =
-    let document = StringBuilder ()
+    let count = 30
+    // A fragment takes about 50 characters
+    let document = StringBuilder (count * 50)
     document.AppendLine "{ ...F0 }" |> ignore
-    for i in 0..29 do
-        let next = (i + 1) % 30
+    for i in 0 .. count - 1 do
+        let next = (i + 1) % count
         document.AppendLine $"fragment F%i{i} on Query {{ ...F%i{next} ...F%i{next} }}"
         |> ignore
     let errors = runIsolated (fun () -> validate (document.ToString ()) |> errorMessages)
     errors
     |> Seq.filter (fun message -> message.EndsWith ("is making a cyclic reference.", StringComparison.Ordinal))
     |> Seq.length
-    |> equals 30
+    |> equals count
 
 [<Fact>]
 let ``Validation of fragments that all spread each other completes quickly`` () =
     // Following the spreads per path visits every ordering of the fragments: 11! paths
     let names = [| for i in 0..11 -> $"F%i{i}" |]
-    let document = StringBuilder ()
+    // A fragment spreads all the others, which takes about 18 characters for each, and 40 more for its own definition
+    let document = StringBuilder (names.Length * (names.Length * 18 + 40))
     document.AppendLine "{ ...F0 }" |> ignore
     for name in names do
         let spreads =
