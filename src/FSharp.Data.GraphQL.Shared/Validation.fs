@@ -1501,14 +1501,15 @@ module Ast =
 
     /// <summary>
     /// Checks the default value of the variable against its declared type. A default value is a constant, so a variable in
-    /// one can not be coerced: following it would never end for a default that refers to its own variable.
+    /// one is not followed: it would never end for a default that refers to its own variable. It is reported along with the
+    /// definition of the variable by <see cref="validateVariableDefaultsAreConstant"/>, whether a field uses the variable or not.
     /// </summary>
     let private checkVariableDefault (schemaInfo : SchemaInfo) (path : FieldPath) (argName : string) (variable : VariableDefinition) =
         match variable.DefaultValue with
         | None -> Success
         | Some defaultValue ->
             match schemaInfo.TryGetInputType (variable.Type) with
-            | Some typeRef -> checkIsCoercible schemaInfo path (fun name _ -> canNotCoerce path name) typeRef argName defaultValue
+            | Some typeRef -> checkIsCoercible schemaInfo path (fun _ _ -> Success) typeRef argName defaultValue
             | None -> canNotCoerce path argName
 
     /// The variables of a definition whose default values do not match their types. The first definition of a name wins.
@@ -1855,6 +1856,38 @@ module Ast =
                             $"A variable '$%s{var.VariableName}' has a type is not an input type defined by the schema (%s{var.Type.ToString ()})."
                         )
                     | _ -> Success)
+            | _ -> Success)
+
+    /// Whether the value is a variable or has one among its items or fields, at any depth
+    let rec private refersToVariable (value : InputValue) =
+        match value with
+        | VariableName _ -> true
+        | ListValue items -> items |> List.exists refersToVariable
+        | ObjectValue props -> props |> Map.exists (fun _ item -> refersToVariable item)
+        | _ -> false
+
+    /// Reports a default value of a variable that refers to a variable, as a default value is a constant: it is used when no value
+    /// is passed for the variable, so there are no values of variables to take.
+    let internal validateVariableDefaultsAreConstant (ctx : ValidationContext) =
+        ctx.Document.Definitions
+        |> ValidationResult.collect (function
+            | OperationDefinition def ->
+                def.VariableDefinitions
+                |> ValidationResult.collect (fun var ->
+                    let isConstant =
+                        match var.DefaultValue with
+                        | Some defaultValue -> not (refersToVariable defaultValue)
+                        | None -> true
+                    match def.Name, isConstant with
+                    | _, true -> Success
+                    | ValueSome operationName, false ->
+                        AstError.AsResult (
+                            $"A variable '$%s{var.VariableName}' in operation '%s{operationName}' has a default value that refers to a variable. A default value must be a constant."
+                        )
+                    | ValueNone, false ->
+                        AstError.AsResult (
+                            $"A variable '$%s{var.VariableName}' has a default value that refers to a variable. A default value must be a constant."
+                        ))
             | _ -> Success)
 
     let private checkVariablesDefinedInDirective (variableDefinitions : Set<string>) (path : FieldPath) (directive : Directive) =
@@ -2325,6 +2358,7 @@ module Ast =
         validateDeferStreamDirectiveLabels
         validateVariableUniqueness
         validateVariablesAsInputTypes
+        validateVariableDefaultsAreConstant
         validateVariablesUsesDefined
         validateAllVariablesUsed
         validateVariableUsagesAllowed

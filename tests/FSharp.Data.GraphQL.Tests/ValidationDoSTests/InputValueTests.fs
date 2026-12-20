@@ -39,12 +39,26 @@ let ``Validation of a list argument selected by many operations checks its liter
     result |> equals Success
     Assert.InRange (allocated, 0L, allocationBudget)
 
+let private nonConstantDefault (variable : string) =
+    $"A variable '$%s{variable}' has a default value that refers to a variable. A default value must be a constant."
+
+[<Fact>]
+let ``Validation of a variable default that refers to its own variable terminates`` () =
+    runIsolated (fun () -> validate "query($a: Int = $a) { list(x: [$a]) }" |> errorMessages)
+    |> equals [ nonConstantDefault "a" ]
+
+[<Fact>]
+let ``Validation of variable defaults that refer to each other terminates`` () =
+    runIsolated (fun () -> validate "query($a: Int = $b, $b: Int = $a) { list(x: [$a, $b]) }" |> errorMessages)
+    |> equals [ nonConstantDefault "a"; nonConstantDefault "b" ]
+
 [<Theory>]
-[<InlineData("query($a: Int = $a) { list(x: [$a]) }", 1)>]
-[<InlineData("query($a: Int = $b, $b: Int = $a) { list(x: [$a, $b]) }", 2)>]
-let ``Validation of a variable default that refers to a variable terminates`` (document : string) (errorCount : int) =
-    runIsolated (fun () -> validate document |> errorMessages)
-    |> equals (List.replicate errorCount (canNotCoerce "x"))
+// Only a directive uses the variable, which no field argument takes, so nothing but its definition can reveal the default
+[<InlineData("query($a: Boolean = $a) { hello @include(if: $a) }", "A variable '$a' has a default value that refers to a variable. A default value must be a constant.")>]
+[<InlineData("query Q($a: Int, $b: [Int!] = [1, $a]) { list(x: $b) other: list(x: [$a]) }", "A variable '$b' in operation 'Q' has a default value that refers to a variable. A default value must be a constant.")>]
+[<InlineData("query($a: String, $i: Item = { name: $a }) { items(x: [$i]) other: items(x: [{ name: $a }]) }", "A variable '$i' has a default value that refers to a variable. A default value must be a constant.")>]
+let ``Validation rejects the default of a variable that refers to a variable however it is used`` (document : string) (message : string) =
+    validate document |> errorMessages |> equals [ message ]
 
 [<Fact>]
 let ``Validation reports the errors of a variable default that has more of them than the limit`` () =
