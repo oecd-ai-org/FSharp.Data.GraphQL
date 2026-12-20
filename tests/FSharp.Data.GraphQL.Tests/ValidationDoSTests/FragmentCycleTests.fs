@@ -19,7 +19,8 @@ let private cyclicReference name = $"Fragment '%s{name}' is making a cyclic refe
 /// fragment, and the last one that of the first, in inline fragments nested as deep as <paramref name="nesting"/>.
 /// </summary>
 /// <remarks>
-/// Each fragment is only as deep as its own wrapping, yet following the spreads of the ring reaches size * nesting levels.
+/// The size of a document is measured without the spreads of fragment cycles, so each fragment is only as deep as its own
+/// wrapping and the ring is within the document limits, yet following its spreads reaches size * nesting levels.
 /// </remarks>
 let private fragmentRing (operation : string) (typeName : string) (size : int) (nesting : int) =
     let document = StringBuilder ()
@@ -75,6 +76,8 @@ let ``Subscription root field rule collects a fragment spread twice only once`` 
 
 [<Fact>]
 let ``Subscription root field rule does not overflow the stack on a ring of deeply nested fragments`` () =
+    // The ring is about as large as the selection limit allows: the fragments count once as definitions and once more for the
+    // operation that follows their cycle
     let size = 99
     let nesting = 120
     let errors =

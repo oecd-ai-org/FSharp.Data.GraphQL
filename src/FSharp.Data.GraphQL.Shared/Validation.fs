@@ -457,28 +457,106 @@ module Ast =
                 fragments.Add (fragment.Name.Value, fragment)
         fragments
 
-    /// The names of the fragments that the selection set spreads, including the spreads nested in its fields and inline fragments
-    let private getSpreadNames (root : Selection list) =
-        let spreadNames = ResizeArray<string> ()
-        // A stack instead of recursion, so a deeply nested document cannot overflow the call stack here
-        let pending = Stack<Selection list> ()
-        pending.Push root
+    /// The size of a selection set before its fragment spreads are inlined.
+    [<Struct>]
+    type private SelectionSetShape = {
+        /// The number of fields, inline fragments and fragment spreads, nested ones included, of their directives and of the arguments of those.
+        Selections : int64
+        /// The deepest nesting level; the selection set itself is level 1, and each field selection set, inline fragment, fragment spread, and list or object of an argument adds one.
+        Depth : int
+        /// The fragment spreads with the level of the selection set that contains each of them.
+        Spreads : ResizeArray<struct (string * int)>
+    }
+
+    /// Whether the value is a list or an object, which hold other values
+    let private holdsValues (value : InputValue) =
+        match value with
+        | ListValue _
+        | ObjectValue _ -> true
+        | _ -> false
+
+    /// The number of lists and objects that hold one another in the value, found with a stack instead of by recursion
+    let private valueDepth (value : InputValue) =
+        let mutable deepest = 0
+        if holdsValues value then
+            // Only lists and objects are put on the stack, so a list of many numbers takes no memory here
+            let pending = Stack<struct (InputValue * int)> ()
+            pending.Push (struct (value, 1))
+            while pending.Count > 0 do
+                let struct (current, depth) = pending.Pop ()
+                deepest <- max deepest depth
+                match current with
+                | ListValue items ->
+                    for item in items do
+                        if holdsValues item then
+                            pending.Push (struct (item, depth + 1))
+                | ObjectValue fields ->
+                    fields
+                    |> Map.iter (fun _ field ->
+                        if holdsValues field then
+                            pending.Push (struct (field, depth + 1))
+                    )
+                | _ -> ()
+        deepest
+
+    let private argumentsDepth (arguments : Argument list) =
+        let mutable deepest = 0
+        for argument in arguments do
+            deepest <- max deepest (valueDepth argument.Value)
+        deepest
+
+    let private directivesDepth (directives : Directive list) =
+        let mutable deepest = 0
+        for directive in directives do
+            deepest <- max deepest (argumentsDepth directive.Arguments)
+        deepest
+
+    /// The number of list and non-null types around the named type
+    let private typeDepth (inputType : InputType) =
+        let mutable current = inputType
+        let mutable depth = 0
+        let mutable isNamed = false
+        while not isNamed do
+            match current with
+            | ListType inner
+            | NonNullType inner ->
+                current <- inner
+                depth <- depth + 1
+            | NamedType _ -> isNamed <- true
+        depth
+
+    // Iterative, so a deeply nested document cannot overflow the stack here
+    let private getSelectionSetShape (root : Selection list) =
+        let mutable selections = 0L
+        let mutable depth = 0
+        let spreads = ResizeArray<struct (string * int)> ()
+        let pending = Stack<struct (Selection list * int)> ()
+        pending.Push (struct (root, 1))
         while pending.Count > 0 do
-            for selection in pending.Pop () do
+            let struct (selectionSet, level) = pending.Pop ()
+            if not selectionSet.IsEmpty && level > depth then
+                depth <- level
+            for selection in selectionSet do
+                selections <- selections + 1L
+                // The directives of a selection are validated with their arguments wherever a spread brings it, so both count
+                // along with it. The arguments of a field do not: a valid field has no more of them than the schema defines
+                for directive in selection.Directives do
+                    selections <- selections + 1L + int64 directive.Arguments.Length
+                depth <- max depth (level + directivesDepth selection.Directives)
                 match selection with
                 | Field field ->
+                    depth <- max depth (level + argumentsDepth field.Arguments)
                     if not field.SelectionSet.IsEmpty then
-                        pending.Push field.SelectionSet
-                | InlineFragment fragment -> pending.Push fragment.SelectionSet
-                | FragmentSpread spread -> spreadNames.Add spread.Name
-        spreadNames
+                        pending.Push (struct (field.SelectionSet, level + 1))
+                | InlineFragment fragment -> pending.Push (struct (fragment.SelectionSet, level + 1))
+                | FragmentSpread spread -> spreads.Add (struct (spread.Name, level))
+        { Selections = selections; Depth = depth; Spreads = spreads }
 
-    /// The names of the fragments that each of the fragments spreads
-    let private getFragmentSpreads (fragments : Dictionary<string, FragmentDefinition>) =
-        let spreads = Dictionary<string, ResizeArray<string>> (fragments.Count, StringComparer.Ordinal)
+    let private getFragmentShapes (fragments : Dictionary<string, FragmentDefinition>) =
+        let shapes = Dictionary<string, SelectionSetShape> (fragments.Count, StringComparer.Ordinal)
         for KeyValue (name, fragment) in fragments do
-            spreads.Add (name, getSpreadNames fragment.SelectionSet)
-        spreads
+            shapes.Add (name, getSelectionSetShape fragment.SelectionSet)
+        shapes
 
     /// <summary>
     /// The names of the fragments that are part of a fragment spread cycle, including fragments that spread themselves.
@@ -486,9 +564,9 @@ module Ast =
     /// <remarks>
     /// Iterative Tarjan's strongly connected components algorithm, linear in the number of fragment spreads.
     /// </remarks>
-    let private findCyclicFragments (fragmentSpreads : Dictionary<string, ResizeArray<string>>) =
-        let indexes = Dictionary<string, int> (fragmentSpreads.Count, StringComparer.Ordinal)
-        let lowLinks = Dictionary<string, int> (fragmentSpreads.Count, StringComparer.Ordinal)
+    let private findCyclicFragments (shapes : Dictionary<string, SelectionSetShape>) =
+        let indexes = Dictionary<string, int> (shapes.Count, StringComparer.Ordinal)
+        let lowLinks = Dictionary<string, int> (shapes.Count, StringComparer.Ordinal)
         let onStack = HashSet<string> (StringComparer.Ordinal)
         let componentStack = Stack<string> ()
         let cyclic = HashSet<string> (StringComparer.Ordinal)
@@ -501,21 +579,21 @@ module Ast =
             componentStack.Push name
             onStack.Add name |> ignore
             pending.Push (struct (name, 0))
-        for root in fragmentSpreads.Keys do
+        for root in shapes.Keys do
             if not (indexes.ContainsKey root) then
                 visit root
                 while pending.Count > 0 do
                     let struct (name, position) = pending.Pop ()
-                    let spreads = fragmentSpreads[name]
+                    let spreads = shapes[name].Spreads
                     if position < spreads.Count then
                         pending.Push (struct (name, position + 1))
-                        let target = spreads[position]
+                        let struct (target, _) = spreads[position]
                         if String.Equals (target, name, StringComparison.Ordinal) then
                             // A fragment that spreads itself is a cycle without any other fragment
                             cyclic.Add name |> ignore
                         elif onStack.Contains target then
                             lowLinks[name] <- min (lowLinks[name]) (indexes[target])
-                        elif fragmentSpreads.ContainsKey target && not (indexes.ContainsKey target) then
+                        elif shapes.ContainsKey target && not (indexes.ContainsKey target) then
                             visit target
                     else
                         if pending.Count > 0 then
@@ -544,9 +622,123 @@ module Ast =
     /// </remarks>
     let private getInlinableFragments (fragmentDefinitions : FragmentDefinition list) =
         let fragments = getFragmentsByName fragmentDefinitions
-        for name in fragments |> getFragmentSpreads |> findCyclicFragments do
+        for name in fragments |> getFragmentShapes |> findCyclicFragments do
             fragments.Remove name |> ignore
         fragments
+
+    /// Adds two counts, stopping at the cap instead of overflowing
+    let private addSaturated (cap : int64) (total : int64) (count : int64) =
+        if count >= cap - total then cap else total + count
+
+    /// <summary>
+    /// The number of selections, counting their directives and the arguments of those, and the nesting depth that validating
+    /// the document inlines, the number saturated at <paramref name="selectionCap"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Every operation and fragment definition is counted with its fragment spreads inlined, as
+    /// <see cref="getValidationContext"/> builds them. Spreads of fragments that form a cycle are not inlined, but some rules
+    /// follow them for each operation, visiting every fragment once, so an operation that reaches a cycle also counts all the
+    /// fragments of the document once.
+    /// </para>
+    /// <para>
+    /// The count of each fragment is computed once (as in Apollo Server's <c>RecursiveSelectionsLimit</c> rule),
+    /// and the traversal is iterative, so neither an exponential fragment bomb nor a long chain of fragments can stall
+    /// or overflow it.
+    /// </para>
+    /// </remarks>
+    let internal measureDocument (selectionCap : int64) (ast : Document) : struct (int64 * int) =
+        let fragments = getFragmentDefinitions ast |> getFragmentsByName
+        let shapes = getFragmentShapes fragments
+        let cyclic = findCyclicFragments shapes
+        let allFragmentSelections =
+            (0L, shapes.Values)
+            ||> Seq.fold (fun total shape -> addSaturated selectionCap total shape.Selections)
+        let isInlined name = shapes.ContainsKey name && not (cyclic.Contains name)
+        let inlined = Dictionary<string, struct (int64 * int * bool)> (shapes.Count, StringComparer.Ordinal)
+        // Requires the inlined size of every inlined spread target to be known already
+        let inlineSpreads (shape : SelectionSetShape) =
+            let mutable selections = shape.Selections
+            let mutable depth = shape.Depth
+            let mutable reachesCycle = false
+            for spread in shape.Spreads do
+                let struct (target, level) = spread
+                if isInlined target then
+                    let struct (targetSelections, targetDepth, targetReachesCycle) = inlined[target]
+                    selections <- addSaturated selectionCap selections targetSelections
+                    depth <- max depth (level + targetDepth)
+                    reachesCycle <- reachesCycle || targetReachesCycle
+                else
+                    reachesCycle <- reachesCycle || cyclic.Contains target
+            struct (selections, depth, reachesCycle)
+        // The fragments that are still to be inlined, each above those that spread it
+        let pending = Stack<string> ()
+        let pushMissingTargets (shape : SelectionSetShape) =
+            let mutable pushed = false
+            for spread in shape.Spreads do
+                let struct (target, _) = spread
+                if isInlined target && not (inlined.ContainsKey target) then
+                    pending.Push target
+                    pushed <- true
+            pushed
+        let measure (shape : SelectionSetShape) =
+            // Post-order over the spread targets, which form no cycle, so this terminates
+            pushMissingTargets shape |> ignore
+            while pending.Count > 0 do
+                let name = pending.Peek ()
+                if inlined.ContainsKey name then
+                    pending.Pop () |> ignore
+                else
+                    let nameShape = shapes[name]
+                    if not (pushMissingTargets nameShape) then
+                        pending.Pop () |> ignore
+                        inlined.Add (name, inlineSpreads nameShape)
+            inlineSpreads shape
+        let shapeOf (definition : Definition) =
+            match definition with
+            // The shapes of the fragments are known, except of one whose name an earlier fragment has
+            | FragmentDefinition fragment when
+                fragment.Name.IsSome
+                && LanguagePrimitives.PhysicalEquality fragments[fragment.Name.Value] fragment
+                ->
+                shapes[fragment.Name.Value]
+            | _ -> getSelectionSetShape definition.SelectionSet
+        let mutable selections = 0L
+        let mutable depth = 0
+        for definition in ast.Definitions do
+            let struct (definitionSelections, definitionDepth, reachesCycle) = measure (shapeOf definition)
+            selections <- addSaturated selectionCap selections definitionSelections
+            depth <- max depth definitionDepth
+            // Validation follows everything that can nest by recursion, not only the selections
+            depth <- max depth (directivesDepth definition.Directives)
+            match definition with
+            | OperationDefinition operation ->
+                if reachesCycle then
+                    selections <- addSaturated selectionCap selections allFragmentSelections
+                for variable in operation.VariableDefinitions do
+                    depth <- max depth (typeDepth variable.Type)
+                    match variable.DefaultValue with
+                    | Some defaultValue -> depth <- max depth (valueDepth defaultValue)
+                    | None -> ()
+            | _ -> ()
+        struct (selections, depth)
+
+    /// <summary>
+    /// Rejects a document whose validation would inline more selections or nest deeper than allowed,
+    /// before any validation context is built for it.
+    /// </summary>
+    /// <remarks>
+    /// Validating and planning a document follow it by recursion, so a deeply nested one that fails this check would overflow
+    /// the stack, which terminates the process. The check itself never recurses.
+    /// </remarks>
+    let internal checkDocumentLimits (maxRecursiveSelections : int) (maxNestingDepth : int) (ast : Document) =
+        let struct (selections, depth) = measureDocument (int64 maxRecursiveSelections + 1L) ast
+        if selections > int64 maxRecursiveSelections then
+            AstError.AsResult $"The document recursively requests too many selections (more than %i{maxRecursiveSelections})."
+        elif depth > maxNestingDepth then
+            AstError.AsResult $"The document is nested too deeply once fragment spreads are inlined (more than %i{maxNestingDepth} levels)."
+        else
+            Success
 
     /// Prepare a ValidationContext for the given Document and SchemaInfo to make validation operations easier.
     let internal getValidationContext (schemaInfo : SchemaInfo) (ast : Document) =
@@ -620,8 +812,9 @@ module Ast =
             | OperationDefinition def when def.OperationType = Subscription ->
                 // As in CollectFields, each fragment is collected once per operation,
                 // which also stops on fragment spread cycles, and fields are grouped by response name.
-                // The selections are walked depth first with a stack: following the spreads of a ring of fragments that each
-                // nest the spread of the next one deeply by recursion would nest a call for every selection of the ring
+                // The selections are walked depth first with a stack: a ring of fragments that each nest the spread of the
+                // next one deeply is within the document limits, and following its spreads by recursion would nest a call
+                // for every selection of the ring
                 let visitedFragments = HashSet<string> (StringComparer.Ordinal)
                 let responseNames = HashSet<string> (StringComparer.Ordinal)
                 let namesInWalkOrder = ResizeArray<string> ()
@@ -1896,9 +2089,25 @@ module Ast =
         validateVariableUsagesAllowed
     ]
 
+    /// Runs all validations against the document, unless the document exceeds the size limits.
+    let internal validateDocumentWithLimits
+        (maxRecursiveSelections : int)
+        (maxNestingDepth : int)
+        (schema : IntrospectionSchema)
+        (ast : Document)
+        =
+        match checkDocumentLimits maxRecursiveSelections maxNestingDepth ast with
+        | ValidationError _ as limitExceeded -> limitExceeded
+        | Success ->
+            let schemaInfo = SchemaInfo.FromIntrospectionSchema (schema)
+            let context = getValidationContext schemaInfo ast
+            allValidations
+            |> ValidationResult.collect (fun validate -> validate context)
+
     /// Run all available Ast validations against the given Document and IntrospectionSchema
     let validateDocument (schema : IntrospectionSchema) (ast : Document) =
-        let schemaInfo = SchemaInfo.FromIntrospectionSchema (schema)
-        let context = getValidationContext schemaInfo ast
-        allValidations
-        |> ValidationResult.collect (fun validate -> validate context)
+        validateDocumentWithLimits
+            DocumentLimitsDefaults.MaxRecursiveSelections
+            DocumentLimitsDefaults.MaxNestingDepth
+            schema
+            ast
