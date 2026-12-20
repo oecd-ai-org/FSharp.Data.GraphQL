@@ -65,10 +65,10 @@ let runIsolated (f : unit -> 'T) : 'T = runOnSmallStack timeout f
 
 let errorMessages (result : ValidationResult<GQLProblemDetails>) =
     match result with
-    | ValidationError errors -> errors |> List.map _.Message
+    | ValidationError errors -> [| for error in errors -> error.Message |]
     | Success ->
         fail "Expected validation errors, but the document is valid."
-        []
+        [||]
 
 /// The bytes the current thread allocates while the function runs
 let allocatedBy (f : unit -> 'T) : struct ('T * int64) =

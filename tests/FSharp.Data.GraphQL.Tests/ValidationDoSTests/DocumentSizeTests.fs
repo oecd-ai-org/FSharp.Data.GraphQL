@@ -20,7 +20,8 @@ let private nestedTooDeeply limit =
 
 /// The operation, followed by the fragments F0 to F(levels - 1) that each spread the next fragment twice, and F(levels)
 let private fragmentBomb (operation : string) (levels : int) =
-    let document = StringBuilder ()
+    // A fragment takes about 50 characters
+    let document = StringBuilder (operation.Length + (levels + 1) * 50)
     document.AppendLine operation |> ignore
     for i in 0 .. levels - 1 do
         document.AppendLine $"fragment F%i{i} on Query {{ ...F%i{i + 1} ...F%i{i + 1} }}"
@@ -31,7 +32,8 @@ let private fragmentBomb (operation : string) (levels : int) =
 
 /// The operation, followed by the fragments F0 to F(length - 1) that each spread the next fragment once, and F(length)
 let private fragmentChain (operation : string) (length : int) =
-    let document = StringBuilder ()
+    // A fragment takes about 40 characters
+    let document = StringBuilder (operation.Length + (length + 1) * 40)
     document.AppendLine operation |> ignore
     for i in 0 .. length - 1 do
         document.AppendLine $"fragment F%i{i} on Query {{ ...F%i{i + 1} }}"
@@ -59,7 +61,7 @@ let ``Many operations spreading a cycle of many selections are rejected`` (opera
     let spreads = String.Join (" ", Seq.replicate 12_000 "...C")
     let document = Parser.parse $"%s{operations} fragment C on Query {{ %s{field} %s{spreads} }}"
     runIsolated (fun () -> validateDocument introspectionSchema document |> errorMessages)
-    |> equals [ tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections ]
+    |> equals [| tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections |]
 
 let private apolloQuery =
     """query {
@@ -123,7 +125,7 @@ let ``Selection limit accepts a document at the limit and rejects a bigger one``
     validateWithLimit apolloQuery |> equals Success
     validateWithLimit apolloBiggerQuery
     |> errorMessages
-    |> equals [ tooManySelections 16 ]
+    |> equals [| tooManySelections 16 |]
 
 [<Fact>]
 let ``Fragment bomb is rejected quickly`` () =
@@ -133,50 +135,56 @@ let ``Fragment bomb is rejected quickly`` () =
             |> errorMessages
         )
     errors
-    |> equals [ tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections ]
+    |> equals [| tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections |]
 
 [<Fact>]
 let ``Unused fragment bomb is rejected quickly`` () =
     let errors = runIsolated (fun () -> validate (fragmentBomb "{ a }" 20) |> errorMessages)
     errors
-    |> equals [ tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections ]
+    |> equals [| tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections |]
 
 [<Fact>]
 let ``Many operations spreading a large fragment are rejected`` () =
-    let document = StringBuilder ()
-    for i in 0..199 do
+    let operations = 200
+    let fields = 1000
+    // An operation takes about 25 characters, and an aliased field about 10
+    let document = StringBuilder (operations * 25 + fields * 10)
+    for i in 0 .. operations - 1 do
         document.AppendLine $"query Q%i{i} {{ ...Big }}" |> ignore
     document.Append "fragment Big on Query {" |> ignore
-    for i in 0..999 do
+    for i in 0 .. fields - 1 do
         document.Append $" a%i{i}: a" |> ignore
     document.AppendLine " }" |> ignore
     let errors = runIsolated (fun () -> validate (document.ToString ()) |> errorMessages)
     errors
-    |> equals [ tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections ]
+    |> equals [| tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections |]
 
 [<Fact>]
 let ``Fragment traversal bomb is rejected quickly`` () =
     // Hot Chocolate: Fragment_Traversal_Bomb_Should_Complete_Quickly (CVE-2025-32032).
     // Hot Chocolate accepts this document; it inlines 50^9 selections here, so the selection limit rejects it.
     let names = "ABCDEFGHIJ"
-    let document = StringBuilder ()
+    let spreadsPerFragment = 50
+    // A spread takes 5 characters, and the rest of a fragment about 30
+    let document = StringBuilder (names.Length * (spreadsPerFragment * 5 + 30))
     document.AppendLine "{...A}" |> ignore
     for i in 0 .. names.Length - 2 do
-        let spreads = String.replicate 50 $" ...%c{names[i + 1]}"
+        let spreads = String.replicate spreadsPerFragment $" ...%c{names[i + 1]}"
         document.AppendLine $"fragment %c{names[i]} on Query {{%s{spreads} }}"
         |> ignore
     document.AppendLine $"fragment %c{names[names.Length - 1]} on Query {{ __typename }}"
     |> ignore
     let errors = runIsolated (fun () -> validate (document.ToString ()) |> errorMessages)
     errors
-    |> equals [ tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections ]
+    |> equals [| tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections |]
 
 [<Fact>]
 let ``Fragment expansion bomb is rejected quickly`` () =
     // Hot Chocolate: Fragment_Expansion_Bomb_Should_Complete_Quickly (CVE-2025-32032).
     // Hot Chocolate accepts this document; it inlines 2^20 field selections here, so the selection limit rejects it.
     let depth = 20
-    let document = StringBuilder ()
+    // A fragment takes about 80 characters
+    let document = StringBuilder ((depth + 1) * 80)
     document.AppendLine "{ field { ...F0 } }" |> ignore
     for i in 0 .. depth - 1 do
         document.AppendLine $"fragment F%i{i} on Query {{ fa: field {{ ...F%i{i + 1} }} fb: field {{ ...F%i{i + 1} }} }}"
@@ -185,17 +193,19 @@ let ``Fragment expansion bomb is rejected quickly`` () =
     |> ignore
     let errors = runIsolated (fun () -> validate (document.ToString ()) |> errorMessages)
     errors
-    |> equals [ tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections ]
+    |> equals [| tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections |]
 
 [<Fact>]
 let ``Deep fragment expansion is valid`` () =
     // Hot Chocolate: Deep_Fragment_Expansion
-    let document = StringBuilder ()
+    let depth = 10
+    // A fragment takes about 80 characters
+    let document = StringBuilder ((depth + 1) * 80)
     document.AppendLine "query { me { ...F0 } }" |> ignore
-    for i in 0..9 do
+    for i in 0 .. depth - 1 do
         document.AppendLine $"fragment F%i{i} on User {{ a: friend {{ ...F%i{i + 1} }} b: friend {{ ...F%i{i + 1} }} }}"
         |> ignore
-    document.AppendLine "fragment F10 on User { a: id b: id }"
+    document.AppendLine $"fragment F%i{depth} on User {{ a: id b: id }}"
     |> ignore
     let actual = runIsolated (fun () -> validate (document.ToString ()))
     actual |> equals Success
@@ -203,11 +213,14 @@ let ``Deep fragment expansion is valid`` () =
 [<Fact>]
 let ``Inline fragments with many aliased typename fields validate quickly`` () =
     // Hot Chocolate: Inline_Fragment_TypeName_Amplification_Should_Be_Rejected_By_Parser (CVE-2023-26144)
-    let document = StringBuilder ()
+    let fragments = 10
+    let fields = 500
+    // An aliased field takes about 18 characters, and the rest of an inline fragment about 24
+    let document = StringBuilder (fragments * (fields * 18 + 24))
     document.AppendLine "{" |> ignore
-    for _ in 0..9 do
+    for _ in 1..fragments do
         document.Append "  ... on Query {" |> ignore
-        for j in 0..499 do
+        for j in 0 .. fields - 1 do
             document.Append $" f%i{j}: __typename" |> ignore
         document.AppendLine " }" |> ignore
     document.AppendLine "}" |> ignore
@@ -218,13 +231,13 @@ let ``Inline fragments with many aliased typename fields validate quickly`` () =
 let ``Long fragment chain is rejected without overflowing the stack`` () =
     let errors = runIsolated (fun () -> validate (fragmentChain "{ ...F0 }" 10_000) |> errorMessages)
     errors
-    |> equals [ tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections ]
+    |> equals [| tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections |]
 
 [<Fact>]
 let ``Fragment chain deeper than the nesting limit is rejected`` () =
     let errors = runIsolated (fun () -> validate (fragmentChain "{ ...F0 }" 200) |> errorMessages)
     errors
-    |> equals [ nestedTooDeeply DocumentLimitsDefaults.MaxNestingDepth ]
+    |> equals [| nestedTooDeeply DocumentLimitsDefaults.MaxNestingDepth |]
 
 [<Fact>]
 let ``Document size counts the directives of selections and their arguments`` () =
@@ -247,6 +260,9 @@ let nestingDepths : TheoryData<string, int> =
         struct ("{ ...F } fragment F on Query { list(x: [[1]]) }", 4)
         struct ("query @include(if: [[[true]]]) { a }", 3)
         struct ("fragment F on Query @include(if: [[[true]]]) { a }", 3)
+        // The arguments of the directives of a fragment are read wherever it is spread, below the level of the spread, which
+        // is the second one here
+        struct ("{ field { ...F } } fragment F on Query @include(if: [[[true]]]) { a }", 5)
         struct ("query($a: Int = [[[1]]]) { a }", 3)
         // Two lists, each of them and their items not null
         struct ("query($a: [[Int!]!]!) { a }", 5)
@@ -259,13 +275,26 @@ let ``Document nesting counts everything that nests`` (document : string) (expec
     depth |> equals expected
 
 [<Fact>]
+let ``Directive arguments of a fragment are nested below every spread of it`` () =
+    // This list is within the limit where the fragment is defined, but validation reads it again below each spread, which is
+    // at the second level here
+    let list = String.replicate 127 "[" + "true" + String.replicate 127 "]"
+    let errors =
+        runIsolated (fun () ->
+            validate $"{{ field {{ ...F }} }} fragment F on Query @include(if: %s{list}) {{ a }}"
+            |> errorMessages
+        )
+    errors
+    |> equals [| nestedTooDeeply DocumentLimitsDefaults.MaxNestingDepth |]
+
+[<Fact>]
 let ``Directives of a fragment spread many times are rejected`` () =
     // Validation reports duplicate directives once, yet expands those of a fragment once for each spread of it
     let directives = String.replicate 1_000 " @defer"
     let spreads = String.Join (" ", Seq.replicate 5_000 "...F")
     let document = Parser.parse $"{{ %s{spreads} }} fragment F on Query {{ ... on Query%s{directives} {{ a }} }}"
     runIsolated (fun () -> validateDocument introspectionSchema document |> errorMessages)
-    |> equals [ tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections ]
+    |> equals [| tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections |]
 
 [<Theory>]
 [<InlineData "a @nope(%s)">]
@@ -276,7 +305,7 @@ let ``Directive arguments of a fragment spread many times are rejected`` (select
     let selection = selection.Replace ("%s", arguments, StringComparison.Ordinal)
     let document = Parser.parse $"{{ %s{spreads} }} fragment F on Query {{ %s{selection} }}"
     runIsolated (fun () -> validateDocument introspectionSchema document |> errorMessages)
-    |> equals [ tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections ]
+    |> equals [| tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections |]
 
 [<Fact>]
 let ``Executor rejects a document with two hundred thousand fields`` () =
@@ -286,9 +315,8 @@ let ``Executor rejects a document with two hundred thousand fields`` () =
     match result with
     | Ok _ -> fail "Expected the execution plan to be rejected."
     | Error (struct (_, errors)) ->
-        errors
-        |> List.map _.Message
-        |> equals [ tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections ]
+        [| for error in errors -> error.Message |]
+        |> equals [| tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections |]
 
 [<Fact>]
 let ``Document size saturates at the cap instead of overflowing`` () =
@@ -296,6 +324,46 @@ let ``Document size saturates at the cap instead of overflowing`` () =
     let document = Parser.parse (fragmentBomb "{ ...F0 }" 70)
     let struct (selections, _) = measureDocument Int64.MaxValue document
     selections |> equals Int64.MaxValue
+
+/// <summary>
+/// A query whose field of each of the levels selects the field of the level below it twice, which makes two to the power of the
+/// levels of selections.
+/// </summary>
+/// <remarks>
+/// The parser creates a node for each occurrence in the text, so only a document that is built in code can share the nodes.
+/// </remarks>
+let private sharedFieldDocument (levels : int) =
+    let field name selectionSet =
+        Field {
+            Name = name
+            Alias = ValueNone
+            Arguments = []
+            Directives = []
+            SelectionSet = selectionSet
+        }
+    let mutable level = field "a" []
+    for _ in 1..levels do
+        level <- field "field" [ level; level ]
+    {
+        Definitions = [
+            OperationDefinition {
+                OperationType = Query
+                Name = ValueNone
+                VariableDefinitions = []
+                Directives = []
+                SelectionSet = [ level ]
+            }
+        ]
+    }
+
+[<Fact>]
+let ``Document that selects shared fields many times is rejected quickly`` () =
+    // Visiting the selections once for each path to them takes two billion steps, yet the first 25,001 of them are enough
+    runIsolated (fun () ->
+        validateDocument introspectionSchema (sharedFieldDocument 30)
+        |> errorMessages
+    )
+    |> equals [| tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections |]
 
 [<Fact>]
 let ``Deeply nested default values are rejected without overflowing the stack`` () =
@@ -309,4 +377,4 @@ let ``Deeply nested default values are rejected without overflowing the stack`` 
             { Definitions = [ OperationDefinition { operation with VariableDefinitions = variables } ] }
         | _ -> failwith "Unexpected document"
     runIsolated (fun () -> validateDocument introspectionSchema document |> errorMessages)
-    |> equals [ nestedTooDeeply DocumentLimitsDefaults.MaxNestingDepth ]
+    |> equals [| nestedTooDeeply DocumentLimitsDefaults.MaxNestingDepth |]

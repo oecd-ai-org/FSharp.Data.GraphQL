@@ -160,6 +160,31 @@ let ``Planning must retain correct types for lists``() =
     friendInfo.ReturnDef |> equals (upcast Person)
 
 [<Fact>]
+let ``Planning must merge the selections of a field selected more than once``() =
+    let Query = Define.Object("Query", [ Define.Field("people", ListOf Person, fun _ () -> people) ])
+    let schema = Schema(Query)
+    let schemaProcessor = Executor(schema)
+    // The field is selected three times under one response name, with other fields between the selections
+    let query = """{
+        people { firstName }
+        people { age friends { firstName } }
+        people { lastName friends { lastName } }
+    }"""
+    let plan = schemaProcessor.CreateExecutionPlanOrFail(query)
+    plan.Fields |> List.map _.Identifier |> equals [ "people" ]
+    let (ResolveCollection(personInfo)) = plan.Fields.Head.Kind
+    let (SelectFields(personFields)) = personInfo.Kind
+    personFields
+    |> List.map _.Identifier
+    |> equals [ "firstName"; "age"; "friends"; "lastName" ]
+    // The selections under the field selected twice are merged as well
+    let (ResolveCollection(friendInfo)) = (personFields |> List.find (fun i -> i.Identifier = "friends")).Kind
+    let (SelectFields(friendFields)) = friendInfo.Kind
+    friendFields
+    |> List.map _.Identifier
+    |> equals [ "firstName"; "lastName" ]
+
+[<Fact>]
 let ``Planning must work with interfaces``() =
     let Query = Define.Object("Query", [ Define.Field("names", ListOf INamed, fun _ () -> []) ])
     let schema = Schema(query = Query, config = { SchemaConfig.Default with Types = [ Person; Animal ] })
