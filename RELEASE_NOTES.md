@@ -343,3 +343,4 @@
 * **Breaking Change** Validation now stops once it has found more than `DocumentLimitsDefaults.MaxValidationErrors` (100) errors, and then reports the first 100 of them and a final "Too many validation errors, error limit reached. Validation aborted." error, as graphql-js does. A rule stops as well once it has found that many: a field with a thousand unknown arguments selected by two thousand fragment spreads allocated 1.9 GB for its errors
 * Fixed validation error accumulation, which was quadratic in the number of errors
 * Added `AstError.Create`, which creates a validation error
+* Fixed validation checking a field of a fragment again for every spread that selects it, and comparing the same two fields again on every path of spreads that leads to them, which grew exponentially with the nesting of the spreads

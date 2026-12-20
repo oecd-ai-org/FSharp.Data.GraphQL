@@ -341,9 +341,63 @@ module Ast =
 
     let private tryFindInArrayOption (finder : 'T -> bool) = ValueOption.bind (Array.vtryFind finder)
 
+    /// <summary>
+    /// Compares fields of the document along with the types that they are selected on. Selections with the same identity
+    /// pass or fail a check alike, however many fragment spreads bring the field into them.
+    /// </summary>
+    /// <remarks>
+    /// The field is compared by reference, as equal fields written twice are two selections of the document. The type is
+    /// part of the identity because a document built in code may select one field object on different types.
+    /// </remarks>
+    let private selectedFieldComparer =
+        HashIdentity.FromFunctions<struct (Field * string * bool)>
+            // The netstandard2.0 build has no System.HashCode, so the hash is that of a tuple of the parts
+            (fun struct (field, typeName, inFragment) ->
+                let parts = struct (LanguagePrimitives.PhysicalHash field, StringComparer.Ordinal.GetHashCode typeName, inFragment)
+                parts.GetHashCode ()
+            )
+            (fun struct (field, typeName, inFragment) struct (otherField, otherTypeName, otherInFragment) ->
+                LanguagePrimitives.PhysicalEquality field otherField
+                && inFragment = otherInFragment
+                && String.Equals (typeName, otherTypeName, StringComparison.Ordinal)
+            )
+
+    let private selectedField (selection : SelectionInfo) =
+        struct (selection.Field, selection.FragmentOrParentType.Name, selection.FragmentType.IsSome)
+
+    /// <summary>
+    /// Makes a check of a selected field run only once for a field that passes it.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A fragment brings its fields into every selection set that spreads it, so checking each selection costs the number of
+    /// spreads times the size of a field, such as that of its arguments, and the document limits do not bound that product.
+    /// </para>
+    /// <para>
+    /// The selections of a field on one type pass or fail alike and differ only in the path, which a failure reports, so
+    /// a failing field is checked wherever it is selected.
+    /// </para>
+    /// </remarks>
+    let private checkOncePerField (ctx : ValidationContext) (check : SelectionInfo -> ValidationResult<GQLProblemDetails>) =
+        if ctx.InlinableFragments.Count = 0 then
+            // Only a spread brings a field into another selection set, so without fragments there is nothing to remember
+            check
+        else
+            let passedFields = HashSet<struct (Field * string * bool)> (selectedFieldComparer)
+            fun (selection : SelectionInfo) ->
+                let field = selectedField selection
+                if passedFields.Contains field then
+                    Success
+                else
+                    let result = check selection
+                    if result.IsSuccess then
+                        passedFields.Add field |> ignore
+                    result
+
     let private onAllSelections (ctx : ValidationContext) (onSelection : SelectionInfo -> ValidationResult<GQLProblemDetails>) =
+        let check = checkOncePerField ctx onSelection
         let rec traverseSelections selection =
-            (onSelection selection)
+            (check selection)
             @@ (selection.SelectionSet
                 |> ValidationResult.collect traverseSelections)
         ctx.Definitions
@@ -881,27 +935,67 @@ module Ast =
         let applicableTypes = Set.intersect parentPossibleTypes fragmentPossibleTypes
         applicableTypes.Count > 0
 
-    let rec private sameResponseShape (fieldA : SelectionInfo, fieldB : SelectionInfo) =
-        if fieldA.FieldType = fieldB.FieldType then
-            let fieldsForName = Dictionary<string, SelectionInfo list> ()
-            fieldA.SelectionSet
-            |> List.iter (fun selection -> Dictionary.addWith (List.append) selection.AliasOrName [ selection ] fieldsForName)
-            fieldB.SelectionSet
-            |> List.iter (fun selection -> Dictionary.addWith (List.append) selection.AliasOrName [ selection ] fieldsForName)
-            fieldsForName
-            |> ValidationResult.collect (fun (KeyValue (_, selectionSet)) ->
-                if selectionSet.Length < 2 then
-                    Success
-                else
-                    List.pairwise selectionSet
-                    |> ValidationResult.collect sameResponseShape)
-        else
-            AstError.AsResult (
-                $"Field name or alias '%s{fieldA.AliasOrName}' appears two times, but they do not have the same return types in the scope of the parent type.",
-                fieldA.Path
-            )
+    /// <summary>
+    /// The pairs of selections that have passed the two checks of the field selection merging rule.
+    /// </summary>
+    /// <remarks>
+    /// Fragment spreads inline one field many times, so without this the same pairs are compared again on every path that
+    /// leads to them, which grows exponentially with the nesting of the spreads. Only success is remembered, as a failure
+    /// reports the path, and failures are bounded by the error limit.
+    /// </remarks>
+    type private ComparedPairs () =
+        let ids = Dictionary<struct (Field * string * bool), int> (selectedFieldComparer)
 
-    let rec private fieldsInSetCanMerge (set : SelectionInfo list) =
+        let idOf (selection : SelectionInfo) =
+            let field = selectedField selection
+            match ids.TryGetValue field with
+            | true, id -> id
+            | false, _ ->
+                let id = ids.Count
+                ids[field] <- id
+                id
+
+        member val Shapes = HashSet<struct (int * int)> ()
+        member val Merges = HashSet<struct (int * int)> ()
+
+        member _.Check (passed : HashSet<struct (int * int)>, fieldA : SelectionInfo, fieldB : SelectionInfo, check) =
+            let pair = struct (idOf fieldA, idOf fieldB)
+            if passed.Contains pair then
+                Success
+            else
+                let result : ValidationResult<GQLProblemDetails> = check ()
+                if result.IsSuccess then
+                    passed.Add pair |> ignore
+                result
+
+    let rec private sameResponseShape (compared : ComparedPairs) (fieldA : SelectionInfo, fieldB : SelectionInfo) =
+        compared.Check (
+            compared.Shapes,
+            fieldA,
+            fieldB,
+            fun () ->
+                if fieldA.FieldType = fieldB.FieldType then
+                    let fieldsForName = Dictionary<string, SelectionInfo list> ()
+                    fieldA.SelectionSet
+                    |> List.iter (fun selection -> Dictionary.addWith (List.append) selection.AliasOrName [ selection ] fieldsForName)
+                    fieldB.SelectionSet
+                    |> List.iter (fun selection -> Dictionary.addWith (List.append) selection.AliasOrName [ selection ] fieldsForName)
+                    fieldsForName
+                    |> ValidationResult.collect (fun (KeyValue (_, selectionSet)) ->
+                        if selectionSet.Length < 2 then
+                            Success
+                        else
+                            List.pairwise selectionSet
+                            |> ValidationResult.collect (sameResponseShape compared)
+                    )
+                else
+                    AstError.AsResult (
+                        $"Field name or alias '%s{fieldA.AliasOrName}' appears two times, but they do not have the same return types in the scope of the parent type.",
+                        fieldA.Path
+                    )
+        )
+
+    let rec private fieldsInSetCanMerge (compared : ComparedPairs) (set : SelectionInfo list) =
         let fieldsForName = set |> List.groupBy _.AliasOrName
         fieldsForName
         |> ValidationResult.collect (fun (aliasOrName, selectionSet) ->
@@ -910,33 +1004,40 @@ module Ast =
             else
                 List.pairwise selectionSet
                 |> ValidationResult.collect (fun (fieldA, fieldB) ->
-                    let hasSameShape = sameResponseShape (fieldA, fieldB)
-                    if
-                        fieldA.FragmentOrParentType = fieldB.FragmentOrParentType
-                        || fieldA.FragmentOrParentType.Kind <> TypeKind.OBJECT
-                        || fieldB.FragmentOrParentType.Kind <> TypeKind.OBJECT
-                    then
-                        if fieldA.Field.Name <> fieldB.Field.Name then
-                            hasSameShape
-                            @@ AstError.AsResult (
-                                $"Field name or alias '%s{aliasOrName}' is referring to fields '%s{fieldA.Field.Name}' and '%s{fieldB.Field.Name}', but they are different fields in the scope of the parent type.",
-                                fieldA.Path
-                            )
-                        else if fieldA.Field.Arguments <> fieldB.Field.Arguments then
-                            hasSameShape
-                            @@ AstError.AsResult (
-                                $"Field name or alias '%s{aliasOrName}' refers to field '%s{fieldA.Field.Name}' two times, but each reference has different argument sets.",
-                                fieldA.Path
-                            )
-                        else
-                            let mergedSet = fieldA.SelectionSet @ fieldB.SelectionSet
-                            hasSameShape @@ (fieldsInSetCanMerge mergedSet)
-                    else
-                        hasSameShape))
+                    compared.Check (
+                        compared.Merges,
+                        fieldA,
+                        fieldB,
+                        fun () ->
+                            let hasSameShape = sameResponseShape compared (fieldA, fieldB)
+                            if
+                                fieldA.FragmentOrParentType = fieldB.FragmentOrParentType
+                                || fieldA.FragmentOrParentType.Kind <> TypeKind.OBJECT
+                                || fieldB.FragmentOrParentType.Kind <> TypeKind.OBJECT
+                            then
+                                if fieldA.Field.Name <> fieldB.Field.Name then
+                                    hasSameShape
+                                    @@ AstError.AsResult (
+                                        $"Field name or alias '%s{aliasOrName}' is referring to fields '%s{fieldA.Field.Name}' and '%s{fieldB.Field.Name}', but they are different fields in the scope of the parent type.",
+                                        fieldA.Path
+                                    )
+                                else if fieldA.Field.Arguments <> fieldB.Field.Arguments then
+                                    hasSameShape
+                                    @@ AstError.AsResult (
+                                        $"Field name or alias '%s{aliasOrName}' refers to field '%s{fieldA.Field.Name}' two times, but each reference has different argument sets.",
+                                        fieldA.Path
+                                    )
+                                else
+                                    let mergedSet = fieldA.SelectionSet @ fieldB.SelectionSet
+                                    hasSameShape @@ (fieldsInSetCanMerge compared mergedSet)
+                            else
+                                hasSameShape
+                    )))
 
     let internal validateFieldSelectionMerging (ctx : ValidationContext) =
+        let compared = ComparedPairs ()
         ctx.Definitions
-        |> ValidationResult.collect (fun def -> fieldsInSetCanMerge def.SelectionSet)
+        |> ValidationResult.collect (fun def -> fieldsInSetCanMerge compared def.SelectionSet)
 
     let rec private checkLeafFieldSelection (selection : SelectionInfo) =
         let rec validateByKind (fieldType : IntrospectionTypeRef) (selectionSetLength : int) =
