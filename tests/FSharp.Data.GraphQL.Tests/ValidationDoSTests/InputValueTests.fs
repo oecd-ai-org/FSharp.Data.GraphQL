@@ -102,6 +102,34 @@ let ``Invalid defaults of variables are told from the valid ones by their first 
     Assert.InRange (allocated, 0L, allocationBudget)
 
 [<Fact>]
+let ``Invalid default of a variable is checked once however many fields take the variable`` () =
+    // The default holds twenty thousand valid objects before the invalid one, and each of the hundred fields reports it
+    let objects = String.Join (", ", Seq.replicate 20_000 """{ name: "x" }""")
+    let fields = String.Join (" ", Seq.init 100 (fun i -> $"f%i{i}: items(x: $v)"))
+    let document = Parser.parse $"query($v: [Item!] = [%s{objects}, {{ name: 1 }}]) {{ %s{fields} }}"
+    let struct (result, allocated) =
+        runIsolated (fun () -> allocatedBy (fun () -> validateDocument introspectionSchema document))
+    result |> errorMessages |> List.distinct |> equals [ canNotCoerce "name" ]
+    // Each field reports the error under its own path
+    match result with
+    | ValidationError errors -> errors |> List.map _.Path |> List.distinct |> List.length |> equals 100
+    | Success -> fail "Expected validation errors, but the document is valid."
+    Assert.InRange (allocated, 0L, allocationBudget)
+
+[<Fact>]
+let ``Invalid default of a variable is reported under the name of each argument that takes the variable`` () =
+    // The second field takes the variable under another name, and the third one under the name of the first
+    getContext """query($v: Int = "x") { a: list(x: [$v]) b: items(x: [{ name: $v }]) c: list(x: [$v]) }"""
+    |> validateInputValues
+    |> equals (
+        ValidationError [
+            AstError.Create (canNotCoerce "x", [ box "a" ])
+            AstError.Create (canNotCoerce "name", [ box "b" ])
+            AstError.Create (canNotCoerce "x", [ box "c" ])
+        ]
+    )
+
+[<Fact>]
 let ``Invalid defaults of variables are not searched for a field that references none`` () =
     let definitions = String.Join (", ", Seq.init 10_000 (fun i -> $"$v%i{i}: Int = \"x\""))
     let fields = String.Join (" ", Seq.init 10_000 (fun i -> $"f%i{i}: a"))

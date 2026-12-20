@@ -1512,16 +1512,33 @@ module Ast =
             | Some typeRef -> checkIsCoercible schemaInfo path (fun _ _ -> Success) typeRef argName defaultValue
             | None -> canNotCoerce path argName
 
+    /// <summary>
+    /// A variable whose default value does not match its type, along with the errors that were found in the default.
+    /// </summary>
+    type private InvalidDefault = {
+        Variable : VariableDefinition
+        /// The errors of the default for each name of an argument or input field that takes the variable, as the errors name it.
+        /// The fields that take the variable under one name differ in the path of the errors only, so the default is not checked
+        /// again for each of them.
+        Reported : RememberedResults<string>
+    }
+
     /// The variables of a definition whose default values do not match their types. The first definition of a name wins.
     let private getVariablesWithInvalidDefaults (schemaInfo : SchemaInfo) (variables : VariableDefinition list) =
         let names = HashSet<string> (StringComparer.Ordinal)
-        let invalid = Dictionary<string, VariableDefinition> (StringComparer.Ordinal)
+        let invalid = Dictionary<string, InvalidDefault> (StringComparer.Ordinal)
         for variable in variables do
             if
                 names.Add variable.VariableName
                 && not (ErrorLimit.passes (fun () -> checkVariableDefault schemaInfo [] variable.VariableName variable))
             then
-                invalid.Add (variable.VariableName, variable)
+                invalid.Add (
+                    variable.VariableName,
+                    {
+                        Variable = variable
+                        Reported = RememberedResults<string> (StringComparer.Ordinal)
+                    }
+                )
         invalid
 
     /// <summary>
@@ -1548,7 +1565,7 @@ module Ast =
         )
 
     /// Whether any of the variables has an invalid default. The smaller of the two is walked, as either can be large
-    let private usesInvalidDefault (invalidDefaults : Dictionary<string, VariableDefinition>) (uses : VariableUses) =
+    let private usesInvalidDefault (invalidDefaults : Dictionary<string, InvalidDefault>) (uses : VariableUses) =
         if uses.Names.Count <= invalidDefaults.Count then
             uses.Names |> Seq.exists invalidDefaults.ContainsKey
         else
@@ -1558,6 +1575,7 @@ module Ast =
         // The literal values of a field that can be coerced can be coerced in every definition, so they are checked once.
         // Only the defaults of the variables that the field references differ between the definitions
         let passedLiterals = Dictionary<struct (Field * string * bool), VariableUses> (selectedFieldComparer)
+        let checkDefaultOf = fun struct (path, argName, variable) -> checkVariableDefault ctx.Schema path argName variable
         ctx.Definitions
         |> ValidationResult.collect (fun def ->
             let struct (variables, selectionSet) =
@@ -1568,7 +1586,13 @@ module Ast =
             let checkArguments (selection : SelectionInfo) =
                 let checkDefault (argName : string) (varName : string) =
                     match invalidDefaults.TryGetValue varName with
-                    | true, variable -> checkVariableDefault ctx.Schema selection.Path argName variable
+                    | true, invalid ->
+                        invalid.Reported.GetOrCheck (
+                            argName,
+                            selection.Path,
+                            checkDefaultOf,
+                            struct (selection.Path, argName, invalid.Variable)
+                        )
                     | false, _ -> Success
                 let checkDefaults (uses : VariableUses) =
                     if invalidDefaults.Count = 0 || not (usesInvalidDefault invalidDefaults uses) then
