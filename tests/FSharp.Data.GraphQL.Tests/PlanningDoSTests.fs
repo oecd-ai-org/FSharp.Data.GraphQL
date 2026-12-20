@@ -1,10 +1,12 @@
 module FSharp.Data.GraphQL.Tests.PlanningDoSTests
 
 open System
+open System.Collections.Concurrent
 open System.Collections.Immutable
 open System.Diagnostics
 open System.Text
 open System.Text.Json
+open System.Text.Json.Serialization
 open System.Threading
 open Xunit
 
@@ -217,31 +219,122 @@ let ``Executing fragments deferred conditionally on a variable completes quickly
                     "child", upcast NameValueLookup.ofList [ "child", upcast NameValueLookup.ofList [ "child", null ] ]
                 ]
         ]
-    match result with
-    | Direct (ValueSome data, errors)
-    | Deferred (data, errors, _) ->
+    ensureDirect result
+    <| fun data errors ->
         empty errors
         data |> equals (upcast expected)
-    | _ -> fail $"Expected the data of the node, but got %A{result.Content}"
+
+/// The fields that the plan of the only field of a selection set has for an object of the type A
+let private fieldsUnder (fields : ExecutionInfo list) =
+    match Assert.Single(fields).Kind with
+    | ResolveAbstraction typeFields -> typeFields["A"]
+    | kind -> failwith $"Expected the plan of an interface, but got %A{kind}"
 
 [<Fact>]
 let ``Planning a field selected many times with different selections completes quickly`` () =
     // Merging the selections of the field one after another copies its growing selection set every time
-    let underInterface =
-        [ for i in 0..19_999 -> $"child {{ x%i{i}: id }}" ]
-        |> String.concat " "
-    let underObject =
-        [ for i in 0..19_999 -> $"... {{ child {{ x%i{i}: id }} }}" ]
+    let count = 20_000
+    let aliases = [ for i in 1..count -> $"x%i{i}" ]
+    let selectedWith (wrap : string -> string) =
+        aliases
+        |> Seq.map (fun alias -> wrap $"{{ %s{alias}: id }}")
         |> String.concat " "
     let schema = nodeSchema ()
-    let planUnderInterface = planWithoutValidation schema $"{{ node {{ %s{underInterface} }} }}"
-    let planUnderObject = planWithoutValidation schema $"{{ node {{ ... on A {{ %s{underObject} }} }} }}"
-    planUnderInterface.Fields
+
+    let underInterface = selectedWith (fun selection -> $"child %s{selection}")
+    let plan = planWithoutValidation schema $"{{ node {{ %s{underInterface} }} }}"
+    plan.Fields
+    |> fieldsUnder
+    |> fieldsUnder
     |> List.map _.Identifier
-    |> equals [ "node" ]
-    planUnderObject.Fields
+    |> equals aliases
+
+    let underObject = selectedWith (fun selection -> $"... {{ node %s{selection} }}")
+    let plan = planWithoutValidation schema $"{{ %s{underObject} }}"
+    plan.Fields
+    |> fieldsUnder
     |> List.map _.Identifier
-    |> equals [ "node" ]
+    |> equals aliases
+
+/// The field child nested to the depth, selecting id at the bottom, with the selection of one level under a type condition
+let private chainWithCondition (depth : int) (conditionLevel : int) =
+    let rec selectionAt (level : int) =
+        if level = depth then
+            "id"
+        else
+            let field = $"child {{ %s{selectionAt (level + 1)} }}"
+            if level = conditionLevel then $"... on A {{ %s{field} }}" else field
+    selectionAt 0
+
+let private planIsTooLarge =
+    $"The operation is too complex: its plan needs more than %i{DocumentLimitsDefaults.MaxPlannedFields} fields. Select fewer fields on interfaces and unions, or nest fewer type conditions."
+
+/// Plans a valid document whose plan holds too many fields, which takes far less than the timeout
+let private rejectedPlanErrors (executor : Executor<obj>) (query : string) =
+    match runOnSmallStack timeout (fun () -> executor.CreateExecutionPlan query) with
+    | Ok _ -> failwith "Expected the plan to be too large, but it was made"
+    | Error (struct (_, errors)) -> errors
+
+[<Fact>]
+let ``Planning a field selected under type conditions at many levels is rejected`` () =
+    // Whether each level is of the type of its condition decides which of the selections are merged under it, so the plan
+    // has 2^40 different selection sets
+    let depth = 40
+    let chains = String.Join (" ", Seq.init depth (chainWithCondition depth))
+    let error = rejectedPlanErrors executor $"{{ node {{ %s{chains} }} }}" |> Assert.Single
+    Assert.Equal (planIsTooLarge, error.Message)
+    match error.Extensions with
+    | Include extensions -> Assert.Equal (box ErrorKind.Validation, extensions[CustomErrorFields.Kind])
+    | Skip -> fail "Expected the kind of the error among its extensions"
+
+[<Fact>]
+let ``Planning many fields of an interface with many implementations is rejected`` () =
+    // Every field is planned for each of the implementations
+    let nodeType = nodeInterface ()
+    let implementations = [ for i in 1..50 -> implementation nodeType (Nullable nodeType) $"T%i{i}" ]
+    let executor = Executor (schemaOf nodeType implementations root)
+    let fields = String.Join (" ", Seq.init 10_000 (fun i -> $"a%i{i}: id"))
+    let error = rejectedPlanErrors executor $"{{ node {{ %s{fields} }} }}" |> Assert.Single
+    Assert.Equal (planIsTooLarge, error.Message)
+
+[<Fact>]
+let ``Executing fragments that a variable disables is rejected when merging them makes the plan too large`` () =
+    // Each fragment is planned on its own, so the selections are merged only when the variable disables the fragments
+    let depth = 40
+    let fragments =
+        String.Join (" ", Seq.init depth (fun level -> $"... @defer(if: $f) {{ %s{chainWithCondition depth level} }}"))
+    let plan = planIsolated executor $"query Q($f: Boolean!) {{ node {{ %s{fragments} }} }}"
+    let variables = noVariables.Add ("f", JsonDocument.Parse("false").RootElement)
+    let result = executeIsolated executor plan variables
+    ensureDirect result
+    <| fun data errors ->
+        data |> equals (upcast NameValueLookup.ofList [ "node", null ])
+        let error = Assert.Single errors
+        Assert.Equal (planIsTooLarge, error.Message)
+
+[<Fact>]
+let ``Merging disabled fragments of a deferred fragment into a plan that is too large fails only the deferred fragment`` () =
+    let depth = 40
+    let fragments =
+        String.Join (" ", Seq.init depth (fun level -> $"... @defer(if: $f) {{ %s{chainWithCondition depth level} }}"))
+    let plan = planIsolated executor $"query Q($f: Boolean!) {{ node {{ id ... @defer {{ %s{fragments} }} }} }}"
+    let variables = noVariables.Add ("f", JsonDocument.Parse("false").RootElement)
+    let result = executeIsolated executor plan variables
+    ensureDeferred result
+    <| fun data errors deferred ->
+        empty errors
+        data
+        |> equals (upcast NameValueLookup.ofList [ "node", upcast NameValueLookup.ofList [ "id", upcast "1" ] ])
+        use sub = Observer.create deferred
+        sub.WaitCompleted ()
+        match List.ofSeq sub.Received with
+        | [ DeferredFragmentResult (data, errors, path, fragmentId); completed ] ->
+            data |> equals ValueNone
+            path |> equals [ box "node" ]
+            let error = Assert.Single errors
+            Assert.Equal (planIsTooLarge, error.Message)
+            completed |> equals (DeferredFragmentCompleted ([ "node" ], fragmentId))
+        | events -> fail $"Expected the errors of the fragment and its end, but got %A{events}"
 
 [<Fact>]
 let ``Planning many aliased fields completes quickly`` () =
@@ -418,6 +511,8 @@ let ``Inlining a selection set on several threads at once merges it once`` () =
         fields |> List.map id
     let threadCount = 8
     let results = Array.zeroCreate<ExecutionInfo list> threadCount
+    // An exception that leaves a thread ends the process, so the threads hand theirs to the test
+    let failures = ConcurrentQueue<exn> ()
     use start = new ManualResetEventSlim ()
     let threads =
         [
@@ -426,7 +521,10 @@ let ``Inlining a selection set on several threads at once merges it once`` () =
                     Thread(
                         (fun () ->
                             start.Wait ()
-                            results[index] <- cache.GetOrInline (fields, mergeSlowly)
+                            try
+                                results[index] <- cache.GetOrInline (fields, mergeSlowly)
+                            with ex ->
+                                failures.Enqueue ex
                         ),
                         IsBackground = true
                     )
@@ -444,6 +542,7 @@ let ``Inlining a selection set on several threads at once merges it once`` () =
     ]
     if not unfinished.IsEmpty then
         fail $"Workers %A{unfinished} of %i{threadCount} did not finish within %O{timeout}, so GetOrInline is deadlocked or too slow."
+    Assert.Empty failures
     Assert.Equal (1, merges.Value)
     for result in results do
         Assert.Same (results[0], result)
@@ -454,7 +553,8 @@ let ``Merging the plans of a field selected under many different concrete types 
     // implementations of an interface. Looking every type up in every plan again takes time quadratic in their number
     let count = 40_000
     let kinds = [ for i in 0 .. count - 1 -> ResolveAbstraction (Map.ofList [ $"T%i{i}", [] ]) ]
-    match runOnSmallStack timeout (fun () -> Planning.PlanMerger().MergeKinds ("node", kinds)) with
+    let merger = Planning.PlanMerger (Planning.PlanBudget DocumentLimitsDefaults.MaxPlannedFields)
+    match runOnSmallStack timeout (fun () -> merger.MergeKinds ("node", kinds)) with
     | ResolveAbstraction typeFields -> typeFields.Count |> equals count
     | other -> fail $"Expected the plans to merge into the plan of an abstraction, but they merged into %A{other}"
 

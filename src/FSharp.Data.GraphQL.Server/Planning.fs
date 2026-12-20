@@ -6,6 +6,7 @@ module FSharp.Data.GraphQL.Planning
 open System
 open System.Collections.Generic
 open System.Diagnostics
+open System.Threading
 open FsToolkit.ErrorHandling
 
 open FSharp.Data.GraphQL.Ast
@@ -247,6 +248,36 @@ let private kindListComparer =
             (17, kinds) ||> List.fold (fun hash kind -> (hash * 397) ^^^ LanguagePrimitives.PhysicalHash kind) }
 
 /// <summary>
+/// Raised when a plan would hold more fields than a <see cref="PlanBudget"/> allows.
+/// </summary>
+type internal PlanTooLargeException
+    /// <param name="maxFields">The number of fields that the plan may hold.</param>
+    (maxFields : int) =
+    inherit
+        GQLMessageException
+            $"The operation is too complex: its plan needs more than %i{maxFields} fields. Select fewer fields on interfaces and unions, or nest fewer type conditions."
+
+/// <summary>
+/// The number of fields that may still be put into the selection sets of a plan, shared by everything that builds them.
+/// </summary>
+/// <remarks>
+/// The size of a document does not bound the size of its plan, see <see cref="DocumentLimitsDefaults.MaxPlannedFields"/>.
+/// Deferred fragments are merged on several threads while an operation is executed, so the number is changed atomically.
+/// </remarks>
+[<Sealed>]
+type internal PlanBudget
+    /// <param name="maxFields">The number of fields that the plan may hold.</param>
+    (maxFields : int) =
+    let mutable remaining = maxFields
+
+    /// <summary>
+    /// Counts one more field, and raises a <see cref="PlanTooLargeException"/> when it is one too many.
+    /// </summary>
+    member _.TakeField () =
+        if Interlocked.Decrement &remaining < 0 then
+            raise (PlanTooLargeException maxFields)
+
+/// <summary>
 /// Merges the plans of a field selected more than once, the selections under it in selection order, as
 /// <c>CollectFields</c> merges the selections of a response name.
 /// </summary>
@@ -260,10 +291,19 @@ let private kindListComparer =
 /// selected twice with fields nested under an abstract type meets the same shared plans once for every possible type at
 /// every level. The merged plans are therefore remembered by the plans merged, compared by reference.
 /// </para>
+/// <para>
+/// That does not help with type conditions at several levels: every combination of them selects other plans, so the
+/// number of merged plans doubles with every level. The budget bounds them.
+/// </para>
 /// </remarks>
 [<Sealed>]
-type internal PlanMerger () =
+type internal PlanMerger
+    /// <param name="budget">The number of fields that the merged plans may hold.</param>
+    (budget : PlanBudget) =
     let mergedKinds = Dictionary<ExecutionInfoKind list, ExecutionInfoKind> (kindListComparer)
+
+    /// The number of fields that the merged plans may still hold
+    member _.Budget = budget
 
     /// The first field with the plans of every selection of it merged
     member this.MergeFields (first : ExecutionInfo, later : ExecutionInfo seq) : ExecutionInfo =
@@ -360,6 +400,7 @@ and [<Sealed>] private PlannedFields
 
     /// Adds the field after the fields planned so far, even when a field with its identifier is planned already
     member _.Add (field : ExecutionInfo) =
+        merger.Budget.TakeField ()
         positions.TryAdd (field.Identifier, fields.Count) |> ignore
         fields.Add field
 
@@ -367,6 +408,7 @@ and [<Sealed>] private PlannedFields
     member this.Merge (field : ExecutionInfo) =
         match positions.TryGetValue field.Identifier with
         | true, position ->
+            merger.Budget.TakeField ()
             match laterSelections.TryGetValue position with
             | true, later -> later.Add field
             | false, _ -> laterSelections.Add (position, ResizeArray [ field ])
@@ -384,7 +426,10 @@ and [<Sealed>] private PlannedFields
 /// The fields with every deferred fragment the predicate selects replaced by its own fields, merged into the selection
 /// as if the directive were absent; a fragment the predicate does not select stays among the fields as it is.
 /// </summary>
-let internal inlineDeferredFragments (inlines : ExecutionInfo -> bool) (fields : ExecutionInfo list) =
+/// <param name="budget">The number of fields that the merged plans may hold.</param>
+/// <param name="inlines">Whether a deferred fragment is replaced by its own fields.</param>
+/// <param name="fields">The fields of the selection set.</param>
+let internal inlineDeferredFragments (budget : PlanBudget) (inlines : ExecutionInfo -> bool) (fields : ExecutionInfo list) =
     let isInlined (field : ExecutionInfo) =
         match field.Kind with
         | ResolveDeferredFragment _ -> inlines field
@@ -392,7 +437,7 @@ let internal inlineDeferredFragments (inlines : ExecutionInfo -> bool) (fields :
     if not (fields |> List.exists isInlined) then
         fields
     else
-        let merged = PlannedFields (PlanMerger ())
+        let merged = PlannedFields (PlanMerger budget)
         let rec mergeFragment (fragmentFields : ExecutionInfo list) =
             for field in fragmentFields do
                 match field.Kind with
@@ -416,24 +461,25 @@ let private hasDeferredFragments (kind : ExecutionInfoKind) =
     | _ -> false
 
 /// The fields with their deferred fragment entries, nested ones included, copying the field instead
-let rec private withEntriesOf (field : ExecutionInfo) (fields : ExecutionInfo list) =
+let rec private withEntriesOf (budget : PlanBudget) (field : ExecutionInfo) (fields : ExecutionInfo list) =
     fields
     |> List.map (fun entry ->
+        budget.TakeField ()
         match entry.Kind with
         | ResolveDeferredFragment (label, fragmentId, enabled, fragmentFields) -> {
             field with
                 Identifier = entry.Identifier
                 Include = entry.Include
-                Kind = ResolveDeferredFragment (label, fragmentId, enabled, withEntriesOf field fragmentFields)
+                Kind = ResolveDeferredFragment (label, fragmentId, enabled, withEntriesOf budget field fragmentFields)
           }
         | _ -> entry
     )
 
 /// The plan with the deferred fragment entries of its selection set copying the field, which reuses a plan made for another field
-let private withDeferredFragmentsOf (field : ExecutionInfo) (kind : ExecutionInfoKind) =
+let private withDeferredFragmentsOf (budget : PlanBudget) (field : ExecutionInfo) (kind : ExecutionInfoKind) =
     match kind with
-    | SelectFields fields -> SelectFields (withEntriesOf field fields)
-    | ResolveAbstraction typeFields -> ResolveAbstraction (typeFields |> Map.map (fun _ fields -> withEntriesOf field fields))
+    | SelectFields fields -> SelectFields (withEntriesOf budget field fields)
+    | ResolveAbstraction typeFields -> ResolveAbstraction (typeFields |> Map.map (fun _ fields -> withEntriesOf budget field fields))
     | kind -> kind
 
 /// <summary>
@@ -488,7 +534,10 @@ let private includerKeyComparer =
 /// </para>
 /// </remarks>
 [<Sealed>]
-type private PlanState (ctx : PlanningContext) =
+type private PlanState
+    /// <param name="ctx">The operation to plan.</param>
+    /// <param name="budget">The number of fields that the plan may hold.</param>
+    (ctx : PlanningContext, budget : PlanBudget) =
     let fragments = Dictionary<string, FragmentDefinition> (StringComparer.Ordinal)
     do
         for definition in ctx.Document.Definitions do
@@ -525,7 +574,7 @@ type private PlanState (ctx : PlanningContext) =
         Dictionary<struct (Field * OutputDef * Includer), struct (ExecutionInfoKind * bool)> (plannedSelectionKeyComparer)
 
     /// Merges the plans of the fields selected more than once
-    member val Merger = PlanMerger ()
+    member val Merger = PlanMerger budget
 
 /// <summary>
 /// The state of planning one selection set together with the fragments spread into it: the fragments already spread
@@ -671,7 +720,7 @@ and private planFieldSelection (state : PlanState) (info : ExecutionInfo) : Exec
     let key = struct (info.Ast, info.ReturnDef, info.Include)
     match state.PlannedSelections.TryGetValue key with
     | true, struct (kind, false) -> { info with Kind = kind }
-    | true, struct (kind, true) -> { info with Kind = withDeferredFragmentsOf info kind }
+    | true, struct (kind, true) -> { info with Kind = withDeferredFragmentsOf state.Merger.Budget info kind }
     | false, _ ->
         let planned =
             match info.ReturnDef with
@@ -796,7 +845,10 @@ let private planVariables (schema: ISchema) (operation: OperationDefinition) =
             Debug.Fail "Must be prevented by validation"
             raise (MalformedGQLQueryException $"GraphQL query defined variable '$%s{vname}' of type '%s{tdef.ToString()}' which is not an input type definition"))
 
-let internal planOperation (ctx: PlanningContext) : ExecutionPlan =
+/// <summary>
+/// Plans the operation, and raises a <see cref="PlanTooLargeException"/> when the plan would hold more fields.
+/// </summary>
+let internal planOperationWithin (maxFields : int) (ctx : PlanningContext) : ExecutionPlan =
     // Create artificial plan info to start with
     let rootInfo = {
         Identifier = null
@@ -807,7 +859,7 @@ let internal planOperation (ctx: PlanningContext) : ExecutionPlan =
         Definition = Unchecked.defaultof<FieldDef>
         Include = incl
         IsNullable = false }
-    let resolvedInfo = planSelection (PlanState ctx) ctx.Operation.SelectionSet rootInfo (newScope ())
+    let resolvedInfo = planSelection (PlanState (ctx, PlanBudget maxFields)) ctx.Operation.SelectionSet rootInfo (newScope ())
     let fields =
         match resolvedInfo.Kind with
         | SelectFields tf -> tf
@@ -854,3 +906,5 @@ let internal planOperation (ctx: PlanningContext) : ExecutionPlan =
                 MalformedGQLQueryException
                     "Operation to be executed is of type subscription, but no subscription root object was defined in the current schema"
             )
+
+let internal planOperation (ctx : PlanningContext) : ExecutionPlan = planOperationWithin DocumentLimitsDefaults.MaxPlannedFields ctx

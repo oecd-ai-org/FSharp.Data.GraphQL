@@ -170,7 +170,10 @@ type Executor<'Root>(schema: ISchema<'Root>, middlewares : IExecutorMiddleware s
                       Metadata = meta
                       Operation = operation
                       DocumentId = documentId }
-                return runMiddlewares _.PlanOperation planningCtx planOperation
+                try
+                    return runMiddlewares _.PlanOperation planningCtx planOperation
+                with :? PlanTooLargeException as ex ->
+                    return! Error <| [ GQLProblemDetails.CreateWithKind (ex.Message, ErrorKind.Validation) ]
             | ValueNone -> return! Error <| [ GQLProblemDetails.CreateWithKind (
                 "No operation with specified name has been found for provided document",
                 ErrorKind.Validation

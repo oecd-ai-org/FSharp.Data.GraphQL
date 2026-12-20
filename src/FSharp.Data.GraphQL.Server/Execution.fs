@@ -378,6 +378,9 @@ type internal InlinedSelectionSets () =
     // only one of the values they make: the merge must run when the value that was kept is forced, which runs it once
     let inlined = ConcurrentDictionary<ExecutionInfo list, Lazy<ExecutionInfo list>> (HashIdentity.Reference)
 
+    /// The number of fields that all the inlined selection sets of the request may hold together
+    member val Budget = Planning.PlanBudget DocumentLimitsDefaults.MaxPlannedFields
+
     /// <summary>
     /// The fields inlined by <paramref name="inlineFields"/>, which runs once for the same fields, even when several
     /// threads ask for them at the same time.
@@ -398,18 +401,20 @@ let private inlinedSelectionSets = ConditionalWeakTable<ExecutionContext, Inline
 /// <summary>
 /// The fields with every deferred fragment whose <c>if</c> argument is <see langword="false"/> with the variables of
 /// the request replaced by its own fields, merged into the selection as if the directive were absent; a fragment
-/// still deferred stays among the fields as it is.
+/// still deferred, or excluded by <c>@skip</c> or <c>@include</c>, stays among the fields as it is.
 /// </summary>
 let private inlineDisabledFragments (ctx : ExecutionContext) (fields : ExecutionInfo list) =
     let isDisabled (fragment : ExecutionInfo) =
         match fragment.Kind with
-        | ResolveDeferredFragment (_, _, enabled, _) -> enabled ctx.Variables = Ok false
+        | ResolveDeferredFragment (_, _, enabled, _) ->
+            enabled ctx.Variables = Ok false
+            && fragment.Include ctx.Variables <> Ok false
         | _ -> false
     if not (fields |> List.exists isDisabled) then
         fields
     else
         let inlined = inlinedSelectionSets.GetValue (ctx, fun _ -> InlinedSelectionSets ())
-        inlined.GetOrInline (fields, Planning.inlineDeferredFragments isDisabled)
+        inlined.GetOrInline (fields, Planning.inlineDeferredFragments inlined.Budget isDisabled)
 
 /// The root fields a deferred fragment at the operation's root selects, those of the fragments nested in it included.
 let rec private rootFieldsOfFragment (info : ExecutionInfo) =
@@ -908,6 +913,28 @@ and executeObjectFields
     (ctx : ResolveFieldContext)
     (path : FieldPath)
     (value : obj)
+    : AsyncVal<ResolverResult<KeyValuePair<string, obj>>>
+    =
+    let inlined =
+        try
+            Ok (inlineDisabledFragments ctx.Context fields)
+        with :? Planning.PlanTooLargeException as ex ->
+            // Returned as the error of these fields: when they are those of a deferred fragment, an exception would fail
+            // the object that holds the fragment as well, although its own fields are resolved already
+            Error (resolverError path ctx ex)
+    match inlined with
+    | Ok fields -> executeInlinedFields fields objName objDef inputContext ctx path value
+    | Error errs -> raiseErrors errs
+
+/// Executes the fields of an object, into which the deferred fragments that the variables of the request disable are merged already.
+and private executeInlinedFields
+    (fields : ExecutionInfo list)
+    (objName : string)
+    (objDef : ObjectDef)
+    (inputContext : InputExecutionContextProvider)
+    (ctx : ResolveFieldContext)
+    (path : FieldPath)
+    (value : obj)
     : AsyncVal<ResolverResult<KeyValuePair<string, obj>>> = asyncVal {
     let executeField field =
         let argDefs = ctx.Context.FieldExecuteMap.GetArgs (objDef.Name, field.Definition.Name)
@@ -922,7 +949,6 @@ and executeObjectFields
     // on the fragment excludes it
     let ownFields, deferredFragments =
         fields
-        |> inlineDisabledFragments ctx.Context
         |> List.partition (fun field ->
             match field.Kind with
             | ResolveDeferredFragment _ -> false
