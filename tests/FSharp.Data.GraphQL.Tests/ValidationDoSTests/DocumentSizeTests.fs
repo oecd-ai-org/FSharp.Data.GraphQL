@@ -297,6 +297,46 @@ let ``Document size saturates at the cap instead of overflowing`` () =
     let struct (selections, _) = measureDocument Int64.MaxValue document
     selections |> equals Int64.MaxValue
 
+/// <summary>
+/// A query whose field of each of the levels selects the field of the level below it twice, which makes two to the power of the
+/// levels of selections.
+/// </summary>
+/// <remarks>
+/// The parser creates a node for each occurrence in the text, so only a document that is built in code can share the nodes.
+/// </remarks>
+let private sharedFieldDocument (levels : int) =
+    let field name selectionSet =
+        Field {
+            Name = name
+            Alias = ValueNone
+            Arguments = []
+            Directives = []
+            SelectionSet = selectionSet
+        }
+    let mutable level = field "a" []
+    for _ in 1..levels do
+        level <- field "field" [ level; level ]
+    {
+        Definitions = [
+            OperationDefinition {
+                OperationType = Query
+                Name = ValueNone
+                VariableDefinitions = []
+                Directives = []
+                SelectionSet = [ level ]
+            }
+        ]
+    }
+
+[<Fact>]
+let ``Document that selects shared fields many times is rejected quickly`` () =
+    // Visiting the selections once for each path to them takes two billion steps, yet the first 25,001 of them are enough
+    runIsolated (fun () ->
+        validateDocument introspectionSchema (sharedFieldDocument 30)
+        |> errorMessages
+    )
+    |> equals [ tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections ]
+
 [<Fact>]
 let ``Deeply nested default values are rejected without overflowing the stack`` () =
     let mutable value = IntValue 1L
