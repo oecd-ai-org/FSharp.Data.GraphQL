@@ -1,0 +1,78 @@
+/// The literals and the variables of arguments, and the default values of variables
+module FSharp.Data.GraphQL.Tests.ValidationDoSTests.InputValueTests
+
+open System
+open Xunit
+
+open FSharp.Data.GraphQL
+open FSharp.Data.GraphQL.Validation
+open FSharp.Data.GraphQL.Validation.Ast
+
+[<Fact>]
+let ``Validation of a list argument selected by many fragment spreads checks its items once`` () =
+    // Checking the five million items of the inlined document built an error for each of them, gigabytes in all
+    let items = String.Join (", ", Seq.replicate 5_000 "1")
+    let spreads = String.Join (" ", Seq.replicate 1_000 "...F")
+    let document = Parser.parse $"{{ %s{spreads} }} fragment F on Query {{ list(x: [%s{items}]) }}"
+    let struct (result, allocated) =
+        runIsolated (fun () -> allocatedBy (fun () -> validateDocument introspectionSchema document))
+    result |> equals Success
+    Assert.InRange (allocated, 0L, allocationBudget)
+
+let private canNotCoerce name =
+    $"Argument field or value named '%s{name}' can not be coerced. It does not match a valid literal representation for the type."
+
+[<Fact>]
+let ``Validation checks the field of a fragment against the variables of each operation spreading it`` () =
+    validate """query A($v: Int) { ...F } query B($v: Int = "text") { ...F } fragment F on Query { list(x: [$v]) }"""
+    |> errorMessages
+    |> equals [ canNotCoerce "x" ]
+
+[<Fact>]
+let ``Validation of a list argument selected by many operations checks its literals once`` () =
+    // Checking the items again in each of the operations builds the fields of the input type for each of a million items
+    let items = String.Join (", ", Seq.replicate 1_000 """{ name: "x" }""")
+    let operations = String.Join (" ", Seq.init 1_000 (fun i -> $"query Q%i{i} {{ ...F }}"))
+    let document = Parser.parse $"%s{operations} fragment F on Query {{ items(x: [%s{items}]) }}"
+    let struct (result, allocated) =
+        runIsolated (fun () -> allocatedBy (fun () -> validateDocument introspectionSchema document))
+    result |> equals Success
+    Assert.InRange (allocated, 0L, allocationBudget)
+
+[<Theory>]
+[<InlineData("query($a: Int = $a) { list(x: [$a]) }", 1)>]
+[<InlineData("query($a: Int = $b, $b: Int = $a) { list(x: [$a, $b]) }", 2)>]
+let ``Validation of a variable default that refers to a variable terminates`` (document : string) (errorCount : int) =
+    runIsolated (fun () -> validate document |> errorMessages)
+    |> equals (List.replicate errorCount (canNotCoerce "x"))
+
+[<Fact>]
+let ``Invalid defaults of variables are not searched for a field that references none`` () =
+    let definitions = String.Join (", ", Seq.init 10_000 (fun i -> $"$v%i{i}: Int = \"x\""))
+    let fields = String.Join (" ", Seq.init 10_000 (fun i -> $"f%i{i}: a"))
+    runIsolated (fun () ->
+        getContext $"query(%s{definitions}) {{ ...F }} fragment F on Query {{ %s{fields} }}"
+        |> validateInputValues
+    )
+    |> equals Success
+
+[<Fact>]
+let ``Invalid variable defaults do not check the literals of a shared field again`` () =
+    let items = String.Join (", ", Seq.replicate 1_000 """{ name: "x" }""")
+    let operations =
+        String.Join (" ", Seq.init 1_000 (fun i -> $"query Q%i{i}($v: Item = {{ name: 1 }}) {{ ...F }}"))
+    let context = getContext $"%s{operations} fragment F on Query {{ items(x: [%s{items}, $v]) }}"
+    let struct (result, allocated) =
+        runIsolated (fun () -> allocatedBy (fun () -> validateInputValues context))
+    result |> errorMessages |> List.length |> equals 1_000
+    Assert.InRange (allocated, 0L, allocationBudget)
+
+[<Fact>]
+let ``Invalid defaults of variables are searched once for a field that many spreads select`` () =
+    // The smaller of the two sets is searched, and both are large: the variables with an invalid default and those used
+    let definitions = String.Join (", ", Seq.init 20_000 (fun i -> $"$w%i{i}: Int = \"x\""))
+    let values = String.Join (", ", Seq.init 20_000 (fun i -> $"$v%i{i}"))
+    let spreads = String.Join (" ", Seq.replicate 24_000 "...F")
+    let context = getContext $"query(%s{definitions}) {{ %s{spreads} }} fragment F on Query {{ list(x: [%s{values}]) }}"
+    runIsolated (fun () -> validateInputValues context)
+    |> equals Success

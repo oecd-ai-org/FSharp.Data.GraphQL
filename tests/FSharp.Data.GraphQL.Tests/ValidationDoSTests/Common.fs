@@ -11,6 +11,10 @@ open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Validation
 open FSharp.Data.GraphQL.Validation.Ast
 
+type Item = { Name : string }
+
+let ItemType = Define.InputObject<Item> ("Item", [ Define.Input ("name", StringType) ])
+
 #nowarn "40"
 
 let rec UserType : ObjectDef<obj> =
@@ -40,6 +44,7 @@ and QueryType : ObjectDef<obj> =
                 for name in [| "a"; "b"; "c"; "d"; "e" |] do
                     Define.Field (name, StringType, (fun _ _ -> ""))
                 Define.Field ("list", StringType, [ Define.Input ("x", ListOf IntType) ], (fun _ _ -> ""))
+                Define.Field ("items", StringType, [ Define.Input ("x", ListOf ItemType) ], (fun _ _ -> ""))
             ]
     )
 

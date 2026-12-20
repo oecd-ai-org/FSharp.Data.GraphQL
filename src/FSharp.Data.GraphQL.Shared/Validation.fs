@@ -1352,49 +1352,58 @@ module Ast =
             |> getFragmentAndParentTypes
             |> ValidationResult.collect (checkFragmentSpreadIsPossibleInSelection))
 
-    let private checkInputValue (schemaInfo : SchemaInfo) (variables : VariableDefinition list voption) (selection : SelectionInfo) =
-        let rec checkIsCoercible (tref : IntrospectionTypeRef) (argName : string) (value : InputValue) =
-            let canNotCoerce =
-                AstError.AsResult (
-                    $"Argument field or value named '%s{argName}' can not be coerced. It does not match a valid literal representation for the type.",
-                    selection.Path
-                )
+    let private canNotCoerce (path : FieldPath) (argName : string) =
+        AstError.AsResult (
+            $"Argument field or value named '%s{argName}' can not be coerced. It does not match a valid literal representation for the type.",
+            path
+        )
+
+    /// <summary>
+    /// Checks that the value can be coerced to the type, passing each variable that it references to
+    /// <paramref name="checkVariable"/> along with the name of the argument or input field that takes the variable.
+    /// </summary>
+    let private checkIsCoercible
+        (schemaInfo : SchemaInfo)
+        (path : FieldPath)
+        (checkVariable : string -> string -> ValidationResult<GQLProblemDetails>)
+        =
+        let rec check (tref : IntrospectionTypeRef) (argName : string) (value : InputValue) =
             match value with
             | NullValue when tref.Kind = TypeKind.NON_NULL ->
                 AstError.AsResult (
                     $"Argument '%s{argName}' value can not be coerced. It's type is non-nullable but the argument has a null value.",
-                    selection.Path
+                    path
                 )
             | NullValue -> Success
-            | _ when tref.Kind = TypeKind.NON_NULL -> checkIsCoercible tref.OfType.Value argName value
+            | _ when tref.Kind = TypeKind.NON_NULL -> check tref.OfType.Value argName value
             | IntValue _ ->
                 match tref.Name, tref.Kind with
                 | ValueSome ("ID" | "Int" | "Long" | "Float"), TypeKind.SCALAR -> Success
-                | _ -> canNotCoerce
+                | _ -> canNotCoerce path argName
             | FloatValue _ ->
                 match tref.Name, tref.Kind with
                 | ValueSome "Float", TypeKind.SCALAR -> Success
-                | _ -> canNotCoerce
+                | _ -> canNotCoerce path argName
             | BooleanValue _ ->
                 match tref.Name, tref.Kind with
                 | ValueSome "Boolean", TypeKind.SCALAR -> Success
-                | _ -> canNotCoerce
+                | _ -> canNotCoerce path argName
             | StringValue _ ->
                 let invalidScalars = [| "Int"; "Float"; "Boolean" |]
                 match tref.Name, tref.Kind with
                 | (ValueSome x, TypeKind.SCALAR) when not (Array.contains x invalidScalars) -> Success
                 | (ValueSome x, TypeKind.INPUT_OBJECT) when x = FileType.Name -> Success
-                | _ -> canNotCoerce
+                | _ -> canNotCoerce path argName
             | EnumValue _ ->
                 match tref.Kind with
                 | TypeKind.ENUM -> Success
-                | _ -> canNotCoerce
+                | _ -> canNotCoerce path argName
             | ListValue values ->
                 match tref.Kind with
                 | TypeKind.LIST when tref.OfType.IsSome ->
                     values
-                    |> ValidationResult.collect (checkIsCoercible tref.OfType.Value argName)
-                | _ -> canNotCoerce
+                    |> ValidationResult.collect (check tref.OfType.Value argName)
+                | _ -> canNotCoerce path argName
             | ObjectValue props ->
                 match tref.Kind with
                 | TypeKind.OBJECT
@@ -1416,7 +1425,7 @@ module Ast =
                                 then
                                     AstError.AsResult (
                                         $"Can not coerce argument '%s{argName}'. Argument definition '%s{tref.Name.Value}' have a required field '%s{kvp.Key}', but that field does not exist in the literal value for the argument.",
-                                        selection.Path
+                                        path
                                     )
                                 else
                                     Success)
@@ -1424,46 +1433,122 @@ module Ast =
                             props
                             |> ValidationResult.collect (fun kvp ->
                                 match Map.tryFind kvp.Key fieldMap with
-                                | Some fieldTypeRef -> checkIsCoercible fieldTypeRef kvp.Key kvp.Value
+                                | Some fieldTypeRef -> check fieldTypeRef kvp.Key kvp.Value
                                 | None ->
                                     AstError.AsResult (
                                         $"Can not coerce argument '%s{argName}'. The field '%s{kvp.Key}' is not a valid field in the argument definition.",
-                                        selection.Path
+                                        path
                                     ))
                         canCoerceFields @@ canCoerceProps
-                    | ValueNone -> canNotCoerce
-                | _ -> canNotCoerce
-            | VariableName varName ->
-                let variableDefinition =
-                    variables
-                    |> ValueOption.defaultValue []
-                    |> List.vtryPick (fun v ->
-                        if v.VariableName = varName then
-                            ValueSome (v, schemaInfo.TryGetInputType (v.Type))
-                        else
-                            ValueNone)
-                match variableDefinition with
-                | ValueSome (vdef, Some vtype) when vdef.DefaultValue.IsSome -> checkIsCoercible vtype argName vdef.DefaultValue.Value
-                | ValueSome (vdef, None) when vdef.DefaultValue.IsSome -> canNotCoerce
-                | _ -> Success
+                    | ValueNone -> canNotCoerce path argName
+                | _ -> canNotCoerce path argName
+            | VariableName varName -> checkVariable argName varName
+        check
+
+    /// <summary>
+    /// Checks the default value of the variable against its declared type. A default value is a constant, so a variable in
+    /// one can not be coerced: following it would never end for a default that refers to its own variable.
+    /// </summary>
+    let private checkVariableDefault (schemaInfo : SchemaInfo) (path : FieldPath) (argName : string) (variable : VariableDefinition) =
+        match variable.DefaultValue with
+        | None -> Success
+        | Some defaultValue ->
+            match schemaInfo.TryGetInputType (variable.Type) with
+            | Some typeRef -> checkIsCoercible schemaInfo path (fun name _ -> canNotCoerce path name) typeRef argName defaultValue
+            | None -> canNotCoerce path argName
+
+    /// The variables of a definition whose default values do not match their types. The first definition of a name wins.
+    let private getVariablesWithInvalidDefaults (schemaInfo : SchemaInfo) (variables : VariableDefinition list) =
+        let names = HashSet<string> (StringComparer.Ordinal)
+        let invalid = Dictionary<string, VariableDefinition> (StringComparer.Ordinal)
+        for variable in variables do
+            if
+                names.Add variable.VariableName
+                && not (checkVariableDefault schemaInfo [] variable.VariableName variable).IsSuccess
+            then
+                invalid.Add (variable.VariableName, variable)
+        invalid
+
+    /// <summary>
+    /// The variables that the argument values of a field reference, each with the name of the argument or input field
+    /// that takes it, for a field whose literal values can be coerced.
+    /// </summary>
+    type private VariableUses = {
+        Names : HashSet<string>
+        Occurrences : ResizeArray<struct (string * string)>
+    }
+
+    /// Checks the argument values of the selected field, leaving each variable that they reference to the given check.
+    let private checkInputValue
+        (schemaInfo : SchemaInfo)
+        (checkVariable : string -> string -> ValidationResult<GQLProblemDetails>)
+        (selection : SelectionInfo)
+        =
+        let checkValue = checkIsCoercible schemaInfo selection.Path checkVariable
         selection.Field.Arguments
         |> ValidationResult.collect (fun arg ->
-            let argumentTypeRef =
-                selection.InputValues
-                |> Array.tryPick (fun x -> if x.Name = arg.Name then Some x.Type else None)
-            match argumentTypeRef with
-            | Some argumentTypeRef -> checkIsCoercible argumentTypeRef arg.Name arg.Value
-            | None -> Success)
+            match selection.InputValues |> Array.vtryFind (fun x -> x.Name = arg.Name) with
+            | ValueSome input -> checkValue input.Type arg.Name arg.Value
+            | ValueNone -> Success
+        )
+
+    /// Whether any of the variables has an invalid default. The smaller of the two is walked, as either can be large
+    let private usesInvalidDefault (invalidDefaults : Dictionary<string, VariableDefinition>) (uses : VariableUses) =
+        if uses.Names.Count <= invalidDefaults.Count then
+            uses.Names |> Seq.exists invalidDefaults.ContainsKey
+        else
+            invalidDefaults.Keys |> Seq.exists uses.Names.Contains
 
     let internal validateInputValues (ctx : ValidationContext) =
+        // The literal values of a field that can be coerced can be coerced in every definition, so they are checked once.
+        // Only the defaults of the variables that the field references differ between the definitions
+        let passedLiterals = Dictionary<struct (Field * string * bool), VariableUses> (selectedFieldComparer)
         ctx.Definitions
         |> ValidationResult.collect (fun def ->
-            let struct (vars, selectionSet) =
+            let struct (variables, selectionSet) =
                 match def with
-                | OperationDefinitionInfo odef -> struct (ValueSome odef.Definition.VariableDefinitions, odef.SelectionSet)
-                | FragmentDefinitionInfo fdef -> struct (ValueNone, fdef.SelectionSet)
+                | OperationDefinitionInfo odef -> struct (odef.Definition.VariableDefinitions, odef.SelectionSet)
+                | FragmentDefinitionInfo fdef -> struct ([], fdef.SelectionSet)
+            let invalidDefaults = getVariablesWithInvalidDefaults ctx.Schema variables
+            let checkArguments (selection : SelectionInfo) =
+                let checkDefault (argName : string) (varName : string) =
+                    match invalidDefaults.TryGetValue varName with
+                    | true, variable -> checkVariableDefault ctx.Schema selection.Path argName variable
+                    | false, _ -> Success
+                let checkDefaults (uses : VariableUses) =
+                    if invalidDefaults.Count = 0 || not (usesInvalidDefault invalidDefaults uses) then
+                        Success
+                    else
+                        uses.Occurrences
+                        |> ValidationResult.collect (fun struct (argName, varName) -> checkDefault argName varName)
+                let field = selectedField selection
+                match passedLiterals.TryGetValue field with
+                | true, uses -> checkDefaults uses
+                | false, _ ->
+                    let uses = {
+                        Names = HashSet<string> (StringComparer.Ordinal)
+                        Occurrences = ResizeArray ()
+                    }
+                    let record (argName : string) (varName : string) =
+                        uses.Names.Add varName |> ignore
+                        uses.Occurrences.Add (struct (argName, varName))
+                        Success
+                    if (checkInputValue ctx.Schema record selection).IsSuccess then
+                        passedLiterals[field] <- uses
+                        checkDefaults uses
+                    else
+                        // Checked again along with the defaults, so that the errors keep the order of the values
+                        checkInputValue ctx.Schema checkDefault selection
+            // The variables, and so the outcome of the check, are those of one definition
+            let checkArgumentsOnce = checkOncePerField ctx checkArguments
             selectionSet
-            |> ValidationResult.collect (checkInputValue ctx.Schema vars))
+            |> ValidationResult.collect (fun selection ->
+                if selection.Field.Arguments.IsEmpty then
+                    Success
+                else
+                    checkArgumentsOnce selection
+            )
+        )
 
     let rec private getDistinctDirectiveNamesInSelection (path : FieldPath) (selection : Selection) : (FieldPath * Set<string>) list =
         match selection with
