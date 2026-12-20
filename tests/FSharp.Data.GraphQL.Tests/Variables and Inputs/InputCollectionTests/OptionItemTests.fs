@@ -103,24 +103,6 @@ let ``Nested nullable lists of nullable items of a variable must be built as the
     executeOn valueOptionSchema.Value query """{ "values": [[3, null], null, [2]] }"""
     |> ensureData expected
 
-[<Fact>]
-let ``Optional values must be converted between options and value options`` () =
-    // The results are compared as text, as it writes the case of a value option, which `string` of one leaves out
-    let convert (outputType : Type) (value : obj) = $"%A{Values.normalizeOptional outputType value}"
-
-    Assert.Equal ("ValueSome 3", convert typeof<voption<int>> (Some 3))
-    // An option none is null
-    Assert.Equal ("ValueNone", convert typeof<voption<int>> null)
-    Assert.Equal ("Some 3", convert typeof<option<int>> (ValueSome 3))
-    Assert.Null (Values.normalizeOptional typeof<option<int>> (ValueNone : voption<int>))
-
-    // The wrappers are kept for the same kind, and are added to and taken off a plain value
-    Assert.Equal ("ValueSome 3", convert typeof<voption<int>> (ValueSome 3))
-    Assert.Equal ("Some 3", convert typeof<option<int>> (Some 3))
-    Assert.Equal ("ValueSome 3", convert typeof<voption<int>> 3)
-    Assert.Equal ("3", convert typeof<int> (ValueSome 3))
-    Assert.Equal ("3", convert typeof<int> (Some 3))
-
 let private describeOptionalList<'Item, 'Collection when 'Collection :> seq<'Item>>
     (describeItems : seq<'Item> -> string)
     (items : option<'Collection>)

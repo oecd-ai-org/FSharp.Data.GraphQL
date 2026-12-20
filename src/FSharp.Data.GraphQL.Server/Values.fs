@@ -5,6 +5,7 @@
 module internal FSharp.Data.GraphQL.Values
 
 open System
+open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Collections.Immutable
 open System.Diagnostics
@@ -18,19 +19,110 @@ open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Types.Patterns
 open FSharp.Data.GraphQL.Validation
 
-/// The value that a type has for nothing: `ValueNone` for a value option, the default for another value type, and null for
-/// an option, whose `None` is null, and for any other reference type.
+/// The value that a type has for nothing: the default of a value type, which is `ValueNone` for a value option, and null for
+/// a reference type, which is `None` for an option.
 let private wrapOptionalNone (outputType : Type) (inputType : Type) =
-    if inputType.Name <> outputType.Name then
-        if ReflectionHelper.isValueOptionType outputType then
-            let _, valueNone, _ = ReflectionHelper.valueOptionOfType outputType.GenericTypeArguments[0]
-            valueNone
-        elif outputType.IsValueType then
-            Activator.CreateInstance (outputType)
-        else
-            null
+    if inputType.Name <> outputType.Name && outputType.IsValueType then
+        Activator.CreateInstance outputType
     else
         null
+
+/// <summary>
+/// The conversions between the values of a type and the options of them, for a type that is known at run time only.
+/// </summary>
+/// <remarks>
+/// The class is compiled for the type, so a conversion takes a few nanoseconds. Calling the constructor and the property of an option
+/// through reflection takes hundreds of them, and allocates an array for the arguments of every call.
+/// </remarks>
+[<AbstractClass>]
+type private OptionalConversions () =
+
+    /// 3 -> Some 3, null -> None, which is null
+    abstract ToOption : (objnull -> objnull)
+
+    /// 3 -> ValueSome 3, null -> ValueNone
+    abstract ToValueOption : (objnull -> objnull)
+
+    /// Some 3 -> 3
+    abstract OfOption : (objnull -> objnull)
+
+    /// ValueSome 3 -> 3, ValueNone -> null
+    abstract OfValueOption : (objnull -> objnull)
+
+type private OptionalConversions<'Item> () =
+    inherit OptionalConversions ()
+
+    override _.ToOption =
+        function
+        | null -> null
+        | item -> box (Some (unbox<'Item> item))
+
+    override _.ToValueOption =
+        function
+        | null -> box (ValueNone : voption<'Item>)
+        | item -> box (ValueSome (unbox<'Item> item))
+
+    override _.OfOption = fun option -> box (unbox<option<'Item>> option).Value
+
+    override _.OfValueOption =
+        fun option ->
+            match unbox<voption<'Item>> option with
+            | ValueSome item -> box item
+            | ValueNone -> null
+
+let private createOptionalConversions (itemType : Type) : OptionalConversions =
+    typedefof<OptionalConversions<_>>.MakeGenericType itemType
+    |> Activator.CreateInstance
+    |> unbox
+
+/// Matches the type of an option and gives the type of its item.
+[<return : Struct>]
+let private (|OptionOf|_|) (t : Type) =
+    if ReflectionHelper.isOptionType t then
+        ValueSome t.GenericTypeArguments[0]
+    else
+        ValueNone
+
+/// Matches the type of a value option and gives the type of its item.
+[<return : Struct>]
+let private (|ValueOptionOf|_|) (t : Type) =
+    if ReflectionHelper.isValueOptionType t then
+        ValueSome t.GenericTypeArguments[0]
+    else
+        ValueNone
+
+/// <summary>
+/// Chooses the function that converts the values of one type into the other, as <see cref="normalizeOptional"/> describes.
+/// </summary>
+let private createConversion (inputType : Type) (outputType : Type) : objnull -> objnull =
+    match inputType, outputType with
+    // Options of the same kind: there is nothing to add or to take off
+    | OptionOf _, OptionOf _
+    | ValueOptionOf _, ValueOptionOf _ -> id
+    // 'T -> option<'T>: 3 -> Some 3
+    | _, OptionOf itemType when itemType.IsAssignableFrom inputType -> (createOptionalConversions itemType).ToOption
+    // 'T -> voption<'T>: 3 -> ValueSome 3
+    | _, ValueOptionOf itemType when itemType.IsAssignableFrom inputType -> (createOptionalConversions itemType).ToValueOption
+    // option<'T> -> 'T: Some 3 -> 3
+    | OptionOf itemType, _ when outputType.IsAssignableFrom itemType -> (createOptionalConversions itemType).OfOption
+    // voption<'T> -> 'T: ValueSome 3 -> 3, ValueNone -> null. ValueNone is a structure, so it is not null when boxed
+    | ValueOptionOf itemType, _ when outputType.IsAssignableFrom itemType -> (createOptionalConversions itemType).OfValueOption
+    // option<'T> -> voption<'T>: Some 3 -> ValueSome 3. A variable holds the items of its nullable list as options, while the
+    // list of the definition that they are copied into may have value options for items
+    | OptionOf itemType, ValueOptionOf expectedType when expectedType.IsAssignableFrom itemType ->
+        (createOptionalConversions itemType).OfOption
+        >> (createOptionalConversions expectedType).ToValueOption
+    // voption<'T> -> option<'T>: ValueSome 3 -> Some 3, ValueNone -> None, which is null. A default value may be a value
+    // option, while the parameter that gets it is an option
+    | ValueOptionOf itemType, OptionOf expectedType when expectedType.IsAssignableFrom itemType ->
+        (createOptionalConversions itemType).OfValueOption
+        >> (createOptionalConversions expectedType).ToOption
+    // The types do not differ in the option, such as int and string
+    | _ -> id
+
+/// The conversions chosen so far, by the type of the value and the output type. The types come from the definitions of the
+/// schemas and from the values that these give, not from the requests, so there are only so many pairs of them.
+let private conversions = ConcurrentDictionary<struct (Type * Type), objnull -> objnull> ()
 
 /// <summary>
 /// Puts a value into the option that the output type has for it, takes it out of the option it is in, or changes one kind of
@@ -39,6 +131,7 @@ let private wrapOptionalNone (outputType : Type) (inputType : Type) =
 /// <remarks>
 /// The type of the value and the output type are known at run time only, so either of them may be <c>'T</c>, <c>option&lt;'T&gt;</c>
 /// or <c>voption&lt;'T&gt;</c>. A value that differs from the output type in more than the option is returned as it is.
+/// The conversion is chosen once for two types, as this is called for every field of an input object and every item of a list.
 /// </remarks>
 let normalizeOptional (outputType : Type) value =
     match value with
@@ -46,67 +139,14 @@ let normalizeOptional (outputType : Type) value =
     | null -> wrapOptionalNone outputType typeof<obj>
     | value ->
         let inputType = value.GetType ()
-        // The name of a generic type does not have its arguments, so two options of any items have the same name
-        if inputType.Name <> outputType.Name then
-            // The 'T of the output type, which only an option or a value option uses below
-            let expectedOutputType = outputType.GenericTypeArguments.FirstOrDefault ()
-            // 'T -> option<'T>: 3 -> Some 3
-            if
-                ReflectionHelper.isOptionType outputType
-                && expectedOutputType.IsAssignableFrom inputType
-            then
-                let some, _, _ = ReflectionHelper.optionOfType expectedOutputType
-                some value
-            // 'T -> voption<'T>: 3 -> ValueSome 3
-            elif
-                ReflectionHelper.isValueOptionType outputType
-                && expectedOutputType.IsAssignableFrom inputType
-            then
-                let valueSome, _, _ = ReflectionHelper.valueOptionOfType expectedOutputType
-                valueSome value
-            else
-                // The 'T of the type of the value, which only an option or a value option uses below
-                let actualInputType = inputType.GenericTypeArguments.FirstOrDefault ()
-                // option<'T> -> 'T: Some 3 -> 3
-                if
-                    ReflectionHelper.isOptionType inputType
-                    && outputType.IsAssignableFrom actualInputType
-                then
-                    let _, _, getValue = ReflectionHelper.optionOfType actualInputType
-                    getValue value
-                // voption<'T> -> 'T: ValueSome 3 -> 3, ValueNone -> null. ValueNone is a structure, so it is not null when boxed
-                elif
-                    ReflectionHelper.isValueOptionType inputType
-                    && outputType.IsAssignableFrom actualInputType
-                then
-                    let _, valueNone, getValue = ReflectionHelper.valueOptionOfType actualInputType
-                    if value = valueNone then null else getValue value
-                // option<'T> -> voption<'T>: Some 3 -> ValueSome 3. A variable holds the items of its nullable list as options,
-                // while the list of the definition that they are copied into may have value options for items
-                elif
-                    ReflectionHelper.isOptionType inputType
-                    && ReflectionHelper.isValueOptionType outputType
-                    && expectedOutputType.IsAssignableFrom actualInputType
-                then
-                    let _, _, getValue = ReflectionHelper.optionOfType actualInputType
-                    let valueSome, _, _ = ReflectionHelper.valueOptionOfType expectedOutputType
-                    valueSome (getValue value)
-                // voption<'T> -> option<'T>: ValueSome 3 -> Some 3, ValueNone -> None, which is null. A default value may be
-                // a value option, while the parameter that gets it is an option
-                elif
-                    ReflectionHelper.isValueOptionType inputType
-                    && ReflectionHelper.isOptionType outputType
-                    && expectedOutputType.IsAssignableFrom actualInputType
-                then
-                    let some, _, _ = ReflectionHelper.optionOfType expectedOutputType
-                    let _, valueNone, getValue = ReflectionHelper.valueOptionOfType actualInputType
-                    if value = valueNone then null else some (getValue value)
-                // The types do not differ in the option, such as int and string
-                else
-                    value
-        // The same type, or options of the same kind: there is nothing to add or to take off
-        else
+        // Comparing the types is much cheaper than looking for the conversion, and most values need none
+        if Type.(=) (inputType, outputType) then
             value
+        else
+            let types = struct (inputType, outputType)
+            match conversions.TryGetValue types with
+            | true, convert -> convert value
+            | false, _ -> conversions.GetOrAdd (types, createConversion inputType outputType) value
 
 /// Creates the function that builds a collection of the type of a GraphQL list from its coerced items. A list of a type
 /// that no collection can be built for is rejected when the schema is created, instead of failing every request that has it.
@@ -671,17 +711,6 @@ type CoerceVariableInputContext = {
     Input : JsonElement
 }
 
-/// Creates the function that wraps an item of a nullable list into the option, or into the value option, that the
-/// definition of the list has for its items. The functions that make the wrappers are looked up once for a list, not for each item.
-let private createNullableItemWrapper (itemType : Type) : obj -> obj =
-    let some, none, _ =
-        let valueType = itemType.GenericTypeArguments[0]
-        if ReflectionHelper.isValueOptionType itemType then
-            ReflectionHelper.valueOptionOfType valueType
-        else
-            ReflectionHelper.optionOfType valueType
-    fun item -> if item = null then none else some item
-
 /// The value of a field that the JSON object of a variable does not have.
 let private nullElement = JsonDocument.Parse("null").RootElement
 
@@ -781,9 +810,10 @@ let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext 
                 | Nullable _ -> true
                 | _ -> false
 
+            // An item of a nullable list is the option, or the value option, that the definition of the list has for its items
             let wrapItem =
                 if areItemsNullable then
-                    createNullableItemWrapper innerDef.Type
+                    normalizeOptional innerDef.Type
                 else
                     id
             let createItemArray (items : System.Collections.ICollection) = ReflectionHelper.createItemArray innerDef.Type items
