@@ -4,6 +4,7 @@
 module internal Helpers
 
 open System
+open System.Collections.Concurrent
 open System.Collections.Generic
 open System.IO
 open System.Linq
@@ -102,7 +103,8 @@ let ms x =
     x * factor
 
 type TestObserver<'T>(obs : IObservable<'T>, [<Struct>] ?onReceived : TestObserver<'T> -> 'T -> unit) as this =
-    let received = List<'T>()
+    // Read by the test while the source may still send more items: enumerating this queue reads a snapshot
+    let received = ConcurrentQueue<'T>()
     let mutable isCompleted = false
     let mre = new ManualResetEvent(false)
     let mutable subscription = Unchecked.defaultof<IDisposable>
@@ -129,7 +131,7 @@ type TestObserver<'T>(obs : IObservable<'T>, [<Struct>] ?onReceived : TestObserv
             mre.Set() |> ignore
         member _.OnError (error) = error.Reraise()
         member _.OnNext (value) =
-            received.Add (value)
+            received.Enqueue value
             onReceived |> ValueOption.iter (fun evt -> evt this value)
     interface IDisposable with
         member _.Dispose () =
