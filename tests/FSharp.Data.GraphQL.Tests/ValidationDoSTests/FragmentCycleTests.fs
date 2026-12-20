@@ -1,0 +1,169 @@
+// Some of the documents below are ported from the tests of Hot Chocolate
+// (MIT License, Copyright (c) 2018 - present ChilliCream Inc.).
+/// Fragments that spread themselves, on their own or through other fragments
+module FSharp.Data.GraphQL.Tests.ValidationDoSTests.FragmentCycleTests
+
+open System
+open System.Text
+open Xunit
+
+open FSharp.Data.GraphQL
+open FSharp.Data.GraphQL.Tests
+open FSharp.Data.GraphQL.Validation
+open FSharp.Data.GraphQL.Validation.Ast
+
+let private cyclicReference name = $"Fragment '%s{name}' is making a cyclic reference."
+
+/// <summary>
+/// The operation, followed by a ring of the fragments F0 to F(size - 1) on the type, each wrapping the spread of the next
+/// fragment, and the last one that of the first, in inline fragments nested as deep as <paramref name="nesting"/>.
+/// </summary>
+/// <remarks>
+/// Each fragment is only as deep as its own wrapping, yet following the spreads of the ring reaches size * nesting levels.
+/// </remarks>
+let private fragmentRing (operation : string) (typeName : string) (size : int) (nesting : int) =
+    let document = StringBuilder ()
+    document.AppendLine operation |> ignore
+    for i in 0 .. size - 1 do
+        document.Append $"fragment F%i{i} on %s{typeName} {{ " |> ignore
+        for _ in 1..nesting do
+            document.Append $"... on %s{typeName} {{ " |> ignore
+        document.Append $"...F%i{(i + 1) % size} " |> ignore
+        for _ in 1..nesting do
+            document.Append "} " |> ignore
+        document.AppendLine "}" |> ignore
+    document.ToString ()
+
+[<Fact>]
+let ``Subscription root field rule terminates on a fragment that spreads itself`` () =
+    let actual =
+        runIsolated (fun () ->
+            AstValidationTests.getContext "subscription S { ...F } fragment F on Subscription { ...F }"
+            |> validateSubscriptionSingleRootField
+        )
+    actual |> equals Success
+
+[<Fact>]
+let ``Subscription root field rule terminates on fragments that spread each other through an inline fragment`` () =
+    let actual =
+        runIsolated (fun () ->
+            AstValidationTests.getContext
+                """subscription S { ... on Subscription { ...A } }
+fragment A on Subscription { ping ...B }
+fragment B on Subscription { ...A }"""
+            |> validateSubscriptionSingleRootField
+        )
+    actual |> equals Success
+
+[<Fact>]
+let ``Subscription root field rule counts fields selected before a fragment spread`` () =
+    let actual =
+        AstValidationTests.getContext "subscription S { first: ping ...F } fragment F on Subscription { second: ping }"
+        |> validateSubscriptionSingleRootField
+    actual
+    |> errorMessages
+    |> equals [
+        "Subscription operations should have only one root field. Operation 'S' has 2 fields (second, first)."
+    ]
+
+[<Fact>]
+let ``Subscription root field rule collects a fragment spread twice only once`` () =
+    let actual =
+        AstValidationTests.getContext "subscription S { ...F ...F } fragment F on Subscription { ping }"
+        |> validateSubscriptionSingleRootField
+    actual |> equals Success
+
+[<Fact>]
+let ``Subscription root field rule does not overflow the stack on a ring of deeply nested fragments`` () =
+    let size = 99
+    let nesting = 120
+    let errors =
+        runIsolated (fun () ->
+            fragmentRing "subscription S { ...F0 }" AstValidationTests.Subscription.Name size nesting
+            |> Parser.parse
+            |> validateDocument AstValidationTests.schema.Introspected
+            |> errorMessages
+        )
+    // The rule follows the spreads of the operation even when the cycle makes it invalid
+    errors
+    |> equals [ for i in 0 .. size - 1 -> cyclicReference $"F%i{i}" ]
+
+[<Fact>]
+let ``Validation reports no field without a selection set for one that only spreads a cycle`` () =
+    // The spread of a fragment that forms a cycle is not inlined, so the inlined selection set of `me` is empty
+    validate "{ me { ...F } } fragment F on User { id ...F }"
+    |> errorMessages
+    |> equals [ cyclicReference "F" ]
+
+[<Fact>]
+let ``Executor rejects a cyclic fragment in an unselected subscription instead of crashing`` () =
+    let executor = Executor (schema)
+    let result =
+        runIsolated (fun () ->
+            executor.CreateExecutionPlan ("query Q { hello } subscription S { ...F } fragment F on Query { ...F }", operationName = "Q")
+        )
+    match result with
+    | Ok _ -> fail "Expected the execution plan to be rejected."
+    | Error (struct (_, errors)) -> errors |> hasError (cyclicReference "F")
+
+[<Fact>]
+let ``Fragment cycle rule reports only the fragments of the cycle`` () =
+    let actual =
+        getContext "{ a } fragment X on Query { ...A } fragment A on Query { ...A }"
+        |> validateFragmentsMustNotFormCycles
+    actual |> errorMessages |> equals [ cyclicReference "A" ]
+
+[<Fact>]
+let ``Validation of a cyclic fragment bomb completes quickly`` () =
+    let document = StringBuilder ()
+    document.AppendLine "{ ...F0 }" |> ignore
+    for i in 0..29 do
+        let next = (i + 1) % 30
+        document.AppendLine $"fragment F%i{i} on Query {{ ...F%i{next} ...F%i{next} }}"
+        |> ignore
+    let errors = runIsolated (fun () -> validate (document.ToString ()) |> errorMessages)
+    errors
+    |> Seq.filter (fun message -> message.EndsWith ("is making a cyclic reference.", StringComparison.Ordinal))
+    |> Seq.length
+    |> equals 30
+
+[<Fact>]
+let ``Validation of fragments that all spread each other completes quickly`` () =
+    // Following the spreads per path visits every ordering of the fragments: 11! paths
+    let names = [| for i in 0..11 -> $"F%i{i}" |]
+    let document = StringBuilder ()
+    document.AppendLine "{ ...F0 }" |> ignore
+    for name in names do
+        let spreads =
+            names
+            |> Seq.filter (fun other -> other <> name)
+            |> Seq.map (fun other -> $"...%s{other} @defer")
+            |> String.concat " "
+        document.AppendLine $"fragment %s{name} on Query {{ a %s{spreads} }}"
+        |> ignore
+    let errors = runIsolated (fun () -> validate (document.ToString ()) |> errorMessages)
+    errors |> contains (cyclicReference "F11") |> ignore
+
+[<Fact>]
+let ``Recursive fragments fail`` () =
+    // Hot Chocolate: Ensure_Recursive_Fragments_Fail
+    let errors = runIsolated (fun () -> validate "fragment f on Query{...f} {...f}" |> errorMessages)
+    errors |> contains (cyclicReference "f") |> ignore
+
+[<Fact>]
+let ``Recursive fragments nested in fields fail`` () =
+    // Hot Chocolate: Ensure_Recursive_Fragments_Fail_2
+    let document =
+        """fragment f on Query {
+  ...f
+  field {
+    ...f
+    field {
+      ...f
+    }
+  }
+}
+
+{...f}"""
+    let errors = runIsolated (fun () -> validate document |> errorMessages)
+    errors |> contains (cyclicReference "f") |> ignore

@@ -333,3 +333,8 @@
 * Changed the checks for options, value options, skippable values and F# lists in input coercion, execution and the `ObjectListFilter` middleware to compare types instead of the culture-sensitive prefixes of their full names: a check takes about a nanosecond instead of hundreds
 * Fixed `Helpers.unwrap` and `Helpers.objectOptionCast` throwing `NullReferenceException` for an array of options, which they took for an option
 * Removed the internal `Observable.withCompletionMarker`
+* **Breaking Change** Validation no longer inlines the spreads of fragments that form a cycle, so it reports the cycle but not the other errors inside those fragments' spreads. The fragment cycle rule now reports each fragment of a cycle once, including fragments whose type condition is not in the schema, and no longer reports fragments that only spread a cycle
+* **Breaking Change** `SelectionInfoContext.FragmentDefinitions` was replaced by `Fragments`, the fragment definitions that validation inlines, by name. `ValidationContext` has them as `InlinableFragments`, so they are found once for a document and not by every rule that needs them
+* Fixed a stack overflow that crashed the whole server when a document contained a subscription operation spreading a fragment that spreads itself, even when that operation was not the one executed and the schema had no subscription type
+* Fixed validation time growing factorially with fragments that spread each other in a cycle
+* Fixed the subscription single root field rule ignoring the fields selected before a fragment spread, counting a fragment spread twice when it is spread twice and counting a root field selected more than once under one response name, as in `subscription { ping ping }`, as several root fields
