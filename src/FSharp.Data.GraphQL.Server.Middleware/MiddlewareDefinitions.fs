@@ -247,14 +247,14 @@ type internal ObjectListFilterMiddleware<'ObjectType, 'ListType> (reportToMetada
         let hasFilterArgument (owner : string) (field : ExecutionInfo) =
             ctx.FieldExecuteMap.GetArgs (owner, field.Definition.Name)
             |> ValueOption.ofObj
-            |> ValueOption.exists (
-                Array.exists (fun arg ->
-                    String.Equals (arg.Name, "filter", StringComparison.Ordinal)
-                    && (match arg.TypeDef :> TypeDef with
-                        | Nullable (:? InputCustomDefinition<ObjectListFilter>)
-                        | :? InputCustomDefinition<ObjectListFilter> -> true
-                        | _ -> false)
-                )
+            // The fields of a subscription are not in the map: the executor takes their arguments from the definition
+            |> ValueOption.defaultValue field.Definition.Args
+            |> Array.exists (fun arg ->
+                String.Equals (arg.Name, "filter", StringComparison.Ordinal)
+                && (match arg.TypeDef :> TypeDef with
+                    | Nullable (:? InputCustomDefinition<ObjectListFilter>)
+                    | :? InputCustomDefinition<ObjectListFilter> -> true
+                    | _ -> false)
             )
         // The filters of the filter argument of a list field
         let fieldFilters (field : ExecutionInfo) =
@@ -320,6 +320,9 @@ type internal ObjectListFilterMiddleware<'ObjectType, 'ListType> (reportToMetada
         and collectFieldFilters (parent : SelectionPath) (owner : string) (field : ExecutionInfo) =
             // A deferred fragment is no field of the document: only the other plans have an AST to take a name from
             match field.Kind with
+            // A field or a fragment that `@skip` or `@include` excludes filters nothing. The includer is asked before a walk is
+            // recorded, as fields that are included differently share a plan
+            | _ when field.Include ctx.Variables = Ok false -> Ok ()
             | SelectFields _
             | ResolveAbstraction _ ->
                 let path = parent.Child field.Ast.AliasOrName
@@ -332,9 +335,7 @@ type internal ObjectListFilterMiddleware<'ObjectType, 'ListType> (reportToMetada
             | ResolveCollection _ -> Ok ()
             // The fields of a deferred fragment belong to the object that contains the fragment
             | ResolveDeferredFragment (_, _, _, fragmentFields) ->
-                // A fragment that `@skip` or `@include` excludes is not executed, so its fields filter nothing. Its
-                // includer is asked before the walk is recorded, as fragments that are included differently share a plan
-                if field.Include ctx.Variables <> Ok false && parent.FirstWalkOf field.Kind then collectFilters parent owner fragmentFields else Ok ()
+                if parent.FirstWalkOf field.Kind then collectFilters parent owner fragmentFields else Ok ()
             // A deferred, streamed or live field wraps the plan of the field
             | ResolveDeferred plan
             | ResolveStreamed (plan, _)

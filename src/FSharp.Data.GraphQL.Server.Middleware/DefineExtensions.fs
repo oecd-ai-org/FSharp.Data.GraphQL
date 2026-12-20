@@ -21,7 +21,8 @@ module DefineExtensions =
         /// <remarks>
         /// <para>
         /// The weight of a query is the sum of the weights of the fields it selects, the fields of every possible type of an
-        /// abstract field included, and the query is rejected when the sum exceeds the threshold.
+        /// abstract field included, and the query is rejected when the sum exceeds the threshold at any of them, even when
+        /// negative weights take the sum of the whole query back below it.
         /// </para>
         /// <para>
         /// The weights are added up by the plan of the query: the weights of the fields of a selection set are added to
@@ -29,7 +30,7 @@ module DefineExtensions =
         /// the plan shares is measured once. Fractional weights can therefore add up to a slightly different number than
         /// when they are added one after another in selection order: a field weighted 0.1 that selects fields weighted 0.2
         /// and 0.3 weighs 0.6, which a threshold of 0.6 accepts, whereas adding the same weights in selection order gives
-        /// 0.6000000000000001. A query whose weight equals the threshold is accepted. When the decision has to be exact, set
+        /// 0.6000000000000001. A sum that equals the threshold does not exceed it. When the decision has to be exact, set
         /// the threshold below the weight to reject and use integral weights whose sums, the intermediate ones included,
         /// stay in the range that a float holds exactly, or keep a margin from the threshold.
         /// </para>

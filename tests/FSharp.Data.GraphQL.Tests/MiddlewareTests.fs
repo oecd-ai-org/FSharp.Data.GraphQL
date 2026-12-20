@@ -1914,6 +1914,67 @@ let ``Object list filter: Must not read a filter argument of another type as an 
     |> equals [ [ box "A"; box "subjects" ], Equals ({ FieldName = "id"; Value = 2L }, null) ]
 
 [<Fact>]
+let ``Object list filter: Must return the filter of a subscription field in Metadata`` () =
+    // The executor has no arguments on record for the fields of a subscription: they are in the definition of the field
+    let buildingType =
+        Define.Object<Building>("Building", [ Define.Field ("id", IntType, (fun _ (building : Building) -> building.Id)) ])
+    let queryType =
+        Define.Object<Root>("Query", [ Define.Field ("buildings", ListOf buildingType, (fun _ _ -> Seq.empty)) ])
+    let subscriptionType =
+        Define.SubscriptionObject<Root> (
+            "Subscription",
+            [
+                Define.SubscriptionField (
+                    "buildings",
+                    queryType,
+                    ListOf buildingType,
+                    "The buildings that are added",
+                    [ Define.Input ("filter", Nullable ObjectListFilterType) ],
+                    (fun _ _ (buildings : Building seq) -> Some buildings)
+                )
+            ]
+        )
+    let schema = Schema (queryType, subscription = subscriptionType)
+    let executor = Executor (schema, [ Define.ObjectListFilterMiddleware<Building, Building>(true) ])
+    let query = "subscription ($filter: ObjectListFilter) { buildings(filter: $filter) { id } }"
+    let variables = ImmutableDictionary<string, JsonElement>.Empty.Add ("filter", JsonDocument.Parse("{ \"id\": 2 }").RootElement)
+    let result =
+        executor.AsyncExecute (query, getMockInputContext, { clientId = 1 }, variables)
+        |> sync
+    match result with
+    | Stream _ -> ()
+    | _ -> fail $"Expected the events of the subscription, but got%s{Environment.NewLine}%A{result.Content}"
+    result.Metadata.TryFind<ObjectListFilters>("filters")
+    |> wantValueSome
+    |> Seq.map (fun (KeyValue (path, filter)) -> path, filter)
+    |> List.ofSeq
+    |> equals [ [ box "buildings" ], Equals ({ FieldName = "id"; Value = 2.0 }, null) ]
+
+[<Fact>]
+let ``Object list filter: Must not return the filters of excluded fields in Metadata`` () =
+    let filteredPaths (query : string) =
+        let result = execute (parse query)
+        match result with
+        | Direct (_, errors)
+        | Deferred (_, errors, _) -> empty errors
+        | _ -> fail $"Expected the data of the query, but got%s{Environment.NewLine}%A{result.Content}"
+        result.Metadata.TryFind<ObjectListFilters>("filters")
+        |> wantValueSome
+        |> Seq.map _.Key
+        |> List.ofSeq
+    let filteredList = "subjects(filter : { id : 2 }) @defer { __typename }"
+
+    // Nothing under an excluded field is executed, so nothing there is filtered
+    filteredPaths $"{{ B (id : 4) {{ id }} A (id : 1) @skip(if : true) {{ %s{filteredList} }} }}"
+    |> equals []
+    filteredPaths "{ B (id : 4) { id subjects(filter : { id : 2 }) @include(if : false) { __typename } } }"
+    |> equals []
+
+    // The same field filters the list where it is not excluded
+    filteredPaths $"{{ B (id : 4) {{ id }} A (id : 1) @skip(if : false) {{ %s{filteredList} }} }}"
+    |> equals [ [ box "A"; box "subjects" ] ]
+
+[<Fact>]
 let ``Object list filter: Must not return the filters of excluded deferred fragments in Metadata`` () =
     let query =
         parse
