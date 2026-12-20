@@ -557,7 +557,9 @@ module Ast =
     let private getFragmentShapes (selectionCap : int64) (fragments : Dictionary<string, FragmentDefinition>) =
         let shapes = Dictionary<string, SelectionSetShape> (fragments.Count, StringComparer.Ordinal)
         for KeyValue (name, fragment) in fragments do
-            shapes.Add (name, getSelectionSetShape selectionCap fragment.SelectionSet)
+            let shape = getSelectionSetShape selectionCap fragment.SelectionSet
+            // Validation reads the arguments of the directives of a fragment wherever it is spread, below the level of the spread
+            shapes.Add (name, { shape with Depth = max shape.Depth (directivesDepth fragment.Directives) })
         shapes
 
     /// <summary>

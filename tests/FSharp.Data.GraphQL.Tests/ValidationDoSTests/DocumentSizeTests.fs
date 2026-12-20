@@ -247,6 +247,9 @@ let nestingDepths : TheoryData<string, int> =
         struct ("{ ...F } fragment F on Query { list(x: [[1]]) }", 4)
         struct ("query @include(if: [[[true]]]) { a }", 3)
         struct ("fragment F on Query @include(if: [[[true]]]) { a }", 3)
+        // The arguments of the directives of a fragment are read wherever it is spread, below the level of the spread, which
+        // is the second one here
+        struct ("{ field { ...F } } fragment F on Query @include(if: [[[true]]]) { a }", 5)
         struct ("query($a: Int = [[[1]]]) { a }", 3)
         // Two lists, each of them and their items not null
         struct ("query($a: [[Int!]!]!) { a }", 5)
@@ -257,6 +260,19 @@ let nestingDepths : TheoryData<string, int> =
 let ``Document nesting counts everything that nests`` (document : string) (expected : int) =
     let struct (_, depth) = measureDocument Int64.MaxValue (Parser.parse document)
     depth |> equals expected
+
+[<Fact>]
+let ``Directive arguments of a fragment are nested below every spread of it`` () =
+    // This list is within the limit where the fragment is defined, but validation reads it again below each spread, which is
+    // at the second level here
+    let list = String.replicate 127 "[" + "true" + String.replicate 127 "]"
+    let errors =
+        runIsolated (fun () ->
+            validate $"{{ field {{ ...F }} }} fragment F on Query @include(if: %s{list}) {{ a }}"
+            |> errorMessages
+        )
+    errors
+    |> equals [ nestedTooDeeply DocumentLimitsDefaults.MaxNestingDepth ]
 
 [<Fact>]
 let ``Directives of a fragment spread many times are rejected`` () =
