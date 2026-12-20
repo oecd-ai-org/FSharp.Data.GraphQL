@@ -231,6 +231,8 @@ type internal ObjectListFilterMiddleware<'ObjectType, 'ListType> (reportToMetada
             failwith $"No lists with specified type '{typeof<'ObjectType>}' where found on object of type '{typeof<'ListType>}'."
         let modifiedTypes =
             typesWithListFields
+            // A subscription type has to stay one: its fields return another type than the object that they are defined on
+            |> Seq.filter (fun (object, _) -> not (object :? SubscriptionObjectDef))
             |> Seq.map (fun (object, fields) -> modifyFields object fields)
             |> Seq.cast<NamedDef>
         ctx.TypeMap.AddTypes (modifiedTypes, overwrite = true)

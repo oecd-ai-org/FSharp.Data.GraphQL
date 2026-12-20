@@ -1913,20 +1913,72 @@ let ``Object list filter: Must not read a filter argument of another type as an 
     filtersOf "{ A (id : 1) { subjects (filter : { id : 2 }) { __typename } } Names (filter : \"x\") }" noVariables
     |> equals [ [ box "A"; box "subjects" ], Equals ({ FieldName = "id"; Value = 2L }, null) ]
 
+let private buildingType =
+    Define.Object<Building>("Building", [ Define.Field ("id", IntType, (fun _ (building : Building) -> building.Id)) ])
+
+/// A root type with a list field, which is the type of the subscription's root value too
+let private buildingsQueryType =
+    Define.Object<Root>("Query", [ Define.Field ("buildings", ListOf buildingType, (fun _ _ -> Seq.empty)) ])
+
+[<Fact>]
+let ``Object list filter: Must accept a literal filter of a root list field`` () =
+    let executor = Executor (Schema buildingsQueryType, [ Define.ObjectListFilterMiddleware<Root, Building>(true) ])
+    let id = ImmutableDictionary<string, JsonElement>.Empty.Add ("id", JsonDocument.Parse("2").RootElement)
+    let filtersOf (query : string) (variables : ImmutableDictionary<string, JsonElement>) =
+        let result =
+            executor.AsyncExecute (query, getMockInputContext, { clientId = 1 }, variables)
+            |> sync
+        ensureDirect result <| fun _ errors -> empty errors
+        result.Metadata.TryFind<ObjectListFilters>("filters")
+        |> wantValueSome
+        |> Seq.map (fun (KeyValue (path, filter)) -> path, filter)
+        |> List.ofSeq
+    let expected = [ [ box "buildings" ], Equals ({ FieldName = "id"; Value = 2L }, null) ]
+
+    filtersOf "{ buildings(filter: { id: 2 }) { id } }" ImmutableDictionary.Empty
+    |> equals expected
+    filtersOf "query ($filter: ObjectListFilter = { id: 2 }) { buildings(filter: $filter) { id } }" ImmutableDictionary.Empty
+    |> equals expected
+    filtersOf "query ($id: Int!) { buildings(filter: { id: $id }) { id } }" id
+    |> equals expected
+
+[<Fact>]
+let ``Object list filter: Must leave a subscription type with the same root value as the filtered lists alone`` () =
+    let subscriptionType =
+        Define.SubscriptionObject<Root> (
+            "Subscription",
+            [
+                Define.SubscriptionField (
+                    "building",
+                    buildingsQueryType,
+                    buildingType,
+                    "The building that is added",
+                    [],
+                    (fun _ _ (building : Building) -> Some building)
+                )
+            ]
+        )
+    let schema = Schema (buildingsQueryType, subscription = subscriptionType)
+    let executor = Executor (schema, [ Define.ObjectListFilterMiddleware<Root, Building>(true) ])
+
+    let result =
+        executor.AsyncExecute ("subscription { building { id } }", getMockInputContext, { clientId = 1 })
+        |> sync
+
+    match result with
+    | Stream _ -> ()
+    | _ -> fail $"Expected the events of the subscription, but got%s{Environment.NewLine}%A{result.Content}"
+
 [<Fact>]
 let ``Object list filter: Must return the filter of a subscription field in Metadata`` () =
     // The executor has no arguments on record for the fields of a subscription: they are in the definition of the field
-    let buildingType =
-        Define.Object<Building>("Building", [ Define.Field ("id", IntType, (fun _ (building : Building) -> building.Id)) ])
-    let queryType =
-        Define.Object<Root>("Query", [ Define.Field ("buildings", ListOf buildingType, (fun _ _ -> Seq.empty)) ])
     let subscriptionType =
         Define.SubscriptionObject<Root> (
             "Subscription",
             [
                 Define.SubscriptionField (
                     "buildings",
-                    queryType,
+                    buildingsQueryType,
                     ListOf buildingType,
                     "The buildings that are added",
                     [ Define.Input ("filter", Nullable ObjectListFilterType) ],
@@ -1934,7 +1986,7 @@ let ``Object list filter: Must return the filter of a subscription field in Meta
                 )
             ]
         )
-    let schema = Schema (queryType, subscription = subscriptionType)
+    let schema = Schema (buildingsQueryType, subscription = subscriptionType)
     let executor = Executor (schema, [ Define.ObjectListFilterMiddleware<Building, Building>(true) ])
     let query = "subscription ($filter: ObjectListFilter) { buildings(filter: $filter) { id } }"
     let variables = ImmutableDictionary<string, JsonElement>.Empty.Add ("filter", JsonDocument.Parse("{ \"id\": 2 }").RootElement)

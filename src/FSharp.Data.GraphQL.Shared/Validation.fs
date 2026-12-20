@@ -1860,6 +1860,12 @@ module Ast =
                 inputFields.Add (inputType.Name, found)
                 found
 
+        // A custom input type, such as the object list filter, is introspected without fields: it reads its value itself
+        let isCustomInputType (inputType : IntrospectionType) =
+            match inputType.InputFields with
+            | ValueSome [||] -> true
+            | _ -> false
+
         // Whether the value can be coerced to the type apart from the variables in it, which are added to the usages
         // with the name of the argument or input field each is first used in, as the errors of checkInputValue name them
         let rec isCoercible (typeRef : IntrospectionTypeRef) (name : string) (value : InputValue) (usages : Dictionary<string, string>) =
@@ -1891,6 +1897,7 @@ module Ast =
                 | TypeKind.UNION
                 | TypeKind.INPUT_OBJECT when typeRef.Name.IsSome ->
                     match schemaInfo.TryGetTypeByRef typeRef with
+                    | ValueSome inputType when isCustomInputType inputType -> true
                     | ValueSome inputType ->
                         let struct (fieldTypes, requiredFields) = getInputFields inputType
                         requiredFields |> Array.forall props.ContainsKey
@@ -1960,6 +1967,7 @@ module Ast =
                 | TypeKind.UNION
                 | TypeKind.INPUT_OBJECT when typeRef.Name.IsSome ->
                     match schemaInfo.TryGetTypeByRef typeRef with
+                    | ValueSome inputType when isCustomInputType inputType -> ()
                     | ValueSome inputType ->
                         let struct (fieldTypes, requiredFields) = getInputFields inputType
                         // The fields that are missing come before the fields given, each in the order of the names
