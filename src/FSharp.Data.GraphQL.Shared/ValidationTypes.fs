@@ -28,7 +28,8 @@ module Result =
         member inline _.Source (result : ValidationResult<'error>) = result.AsResult
 
 /// <summary>
-/// The number of errors beyond which <see cref="ValidationResult.collect"/> stops collecting on the current thread.
+/// The number of errors beyond which <see cref="ValidationResult.collect"/> stops collecting for the document that the current
+/// thread validates.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -38,9 +39,13 @@ module Result =
 /// </para>
 /// <para>
 /// The rules gather their errors with <see cref="ValidationResult.collect"/>, which stops once it holds more errors than the
-/// limit, so the rule that finds too many errors stops where it is, however deep. The limit is kept per thread instead of
-/// being passed to every rule, because the rules reach <see cref="ValidationResult.collect"/> through helpers that take no
-/// context, and a document is validated on a single thread from start to end.
+/// limit, so the rule that finds too many errors stops where it is, however deep. The limit is not passed to every rule,
+/// because the rules reach <see cref="ValidationResult.collect"/> through helpers that take no context.
+/// </para>
+/// <para>
+/// The validation of a document is not parallel: it runs on one thread from start to end. A server validates the documents of
+/// several requests at the same time though, each on a thread of its own, so the limit is kept per thread: a single static
+/// limit would be shared by all of them.
 /// </para>
 /// </remarks>
 module internal ErrorLimit =
@@ -51,7 +56,7 @@ module internal ErrorLimit =
     let current () = limits.Value
 
     /// <summary>
-    /// Limits the errors collected on the current thread until the returned scope is disposed, which restores the limit
+    /// Limits the errors that the current thread collects until the returned scope is disposed, which restores the limit
     /// that was in scope before.
     /// </summary>
     /// <param name="limit">The number of errors beyond which collecting stops.</param>
@@ -79,21 +84,25 @@ module ValidationResult =
     /// reports are accumulated: the errors after them cannot change the result.
     /// </remarks>
     let collect (f : 'T -> ValidationResult<'Err>) (xs : 'T seq) : ValidationResult<'Err> =
-        // Appending to the accumulated list with @@ copies it on every step,
-        // which makes a validation reporting many errors quadratic
-        let limit = ErrorLimit.current ()
-        let mutable errors = ListCollector<'Err> ()
-        let mutable count = 0
-        let mutable failed = false
-        use items = xs.GetEnumerator ()
-        while count <= limit && items.MoveNext () do
-            match f items.Current with
-            | Success -> ()
-            | ValidationError e ->
-                failed <- true
-                errors.AddMany e
-                count <- count + e.Length
-        if failed then ValidationError (errors.Close ()) else Success
+        match xs with
+        // Most of the lists of a document are empty: the arguments and the directives of most fields, the fields of every leaf
+        | :? ('T list) as items when items.IsEmpty -> Success
+        | _ ->
+            // Seq.fold does not fit: it goes through all the items, and this has to stop at the limit. Joining the errors with @@
+            // on every step, as a fold would, also copies those already found, so many errors would take quadratic time
+            let limit = ErrorLimit.current ()
+            let mutable errors = ListCollector<'Err> ()
+            let mutable count = 0
+            let mutable failed = false
+            use items = xs.GetEnumerator ()
+            while count <= limit && items.MoveNext () do
+                match f items.Current with
+                | Success -> ()
+                | ValidationError e ->
+                    failed <- true
+                    errors.AddMany e
+                    count <- count + e.Length
+            if failed then ValidationError (errors.Close ()) else Success
 
     let mapErrors (f : 'Err1 -> 'Err2) (res : ValidationResult<'Err1>) : ValidationResult<'Err2> =
         match res with
