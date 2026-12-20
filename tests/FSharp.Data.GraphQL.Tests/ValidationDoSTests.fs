@@ -575,6 +575,50 @@ let ``Validation of duplicate arguments selected by many fragment spreads stays 
     Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
 
 [<Fact>]
+let ``Argument uniqueness rule counts the arguments of a failing field once however many spreads select it`` () =
+    // The field has ten thousand arguments, one of them twice. Counting them again for each of the spreads takes gigabytes
+    let arguments = String.Join (", ", Seq.init 10_000 (fun i -> $"x%i{i}: 1"))
+    let spreadCount = 2_000
+    let spreads = String.Join (" ", Seq.replicate spreadCount "...F")
+    let context = getContext $"{{ %s{spreads} }} fragment F on Query {{ a(%s{arguments}, x0: 1) }}"
+    let struct (result, allocated) = runIsolated (fun () -> allocatedBy (fun () -> validateArgumentUniqueness context))
+    result
+    |> errorMessages
+    |> equals (
+        List.replicate (spreadCount + 1) "There are 2 arguments with name 'x0' defined in alias or field 'a'. Field arguments must be unique."
+    )
+    Assert.InRange (allocated, 0L, allocationBudget)
+
+[<Fact>]
+let ``Validation reports the path of every selection of a failing field`` () =
+    let paths =
+        match validateArgumentUniqueness (getContext "{ ...F outer: field { ...F } } fragment F on Query { a(x: 1, x: 2) }") with
+        | Success -> []
+        | ValidationError errors ->
+            errors
+            |> List.map (fun error ->
+                match error.Path with
+                | Include path -> path |> List.map string
+                | Skip -> []
+            )
+    paths
+    |> equals [ [ "F"; "a" ]; [ "a" ]; [ "outer"; "a" ] ]
+
+[<Fact>]
+let ``Errors of fields nested in each other count against one error limit`` () =
+    // Every level is wrong. If each of them could report as many errors as the limit for the levels under it, the errors
+    // would be as many as the levels
+    let depth = 50
+    let opening = String.replicate depth "field(no: 1) { "
+    let closing = String.replicate depth " }"
+    let context = getContext $"{{ %s{opening}a%s{closing} }}"
+    use _ = ErrorLimit.within 5
+    validateArgumentNames context
+    |> errorMessages
+    |> List.length
+    |> equals 6
+
+[<Fact>]
 let ``Validation reports a failing field for every selection of it`` () =
     // One selection for each spread, and one in the definition of the fragment
     validate "{ ...F ...F ...F } fragment F on Query { zz }"
@@ -891,30 +935,38 @@ let ``Field merging rule reports as many errors as validation is asked for`` () 
     |> equals "Too many validation errors, error limit reached. Validation aborted."
 
 /// <summary>
-/// The context of the document in a schema whose field items returns the interface Item, implemented by the object types
-/// T0 to T5, whose field value has a type of its own each: Int, Long, Boolean, Float, String and ID.
+/// The context of the document in a schema whose field items returns the interface Item, implemented by an object type for
+/// each of the fields: T0, which has the first field besides its ID, T1, which has the second one, and so on.
 /// </summary>
-let private getValueTypesContext (document : string) =
+let private getItemsContext (fields : FieldDef<obj> seq) (document : string) =
     let itemType = Define.Interface<obj> ("Item", [ Define.Field ("id", StringType) ])
-    let implementation (name : string) (value : FieldDef<obj>) =
-        Define.Object<obj>(
-            name,
-            [ Define.Field ("id", StringType, (fun _ _ -> "")); value ],
-            interfaces = [ itemType ],
-            isTypeOf = (fun _ -> false)
-        )
     let types = [
-        implementation "T0" (Define.Field ("value", IntType, (fun _ _ -> 0)))
-        implementation "T1" (Define.Field ("value", LongType, (fun _ _ -> 0L)))
-        implementation "T2" (Define.Field ("value", BooleanType, (fun _ _ -> false)))
-        implementation "T3" (Define.Field ("value", FloatType, (fun _ _ -> 0.0)))
-        implementation "T4" (Define.Field ("value", StringType, (fun _ _ -> "")))
-        implementation "T5" (Define.Field ("value", IDType, (fun _ _ -> "")))
+        for i, field in Seq.indexed fields do
+            Define.Object<obj>(
+                $"T%i{i}",
+                [ Define.Field ("id", StringType, (fun _ _ -> "")); field ],
+                interfaces = [ itemType ],
+                isTypeOf = (fun _ -> false)
+            )
+            :> NamedDef
     ]
     let queryType =
         Define.Object<obj>("Query", [ Define.Field ("items", Nullable itemType, (fun _ _ -> Option<obj>.None)) ])
-    let config = { SchemaConfig.Default with Types = List.ofSeq (Seq.cast<NamedDef> types) }
-    getContextIn (Schema (queryType, config = config)) document
+    getContextIn (Schema (queryType, config = { SchemaConfig.Default with Types = types })) document
+
+/// <summary>
+/// The context of the document in a schema whose field items returns an interface implemented by the object types T0 to T5,
+/// whose field value has a type of its own each: Int, Long, Boolean, Float, String and ID.
+/// </summary>
+let private getValueTypesContext =
+    getItemsContext [|
+        Define.Field ("value", IntType, (fun _ _ -> 0))
+        Define.Field ("value", LongType, (fun _ _ -> 0L))
+        Define.Field ("value", BooleanType, (fun _ _ -> false))
+        Define.Field ("value", FloatType, (fun _ _ -> 0.0))
+        Define.Field ("value", StringType, (fun _ _ -> ""))
+        Define.Field ("value", IDType, (fun _ _ -> ""))
+    |]
 
 let private differentReturnTypes (responseName : string) =
     $"Field name or alias '%s{responseName}' appears two times, but they do not have the same return types in the scope of the parent type."
@@ -998,6 +1050,76 @@ let ``Field merging of many fields with other arguments under different object t
     let context = getTwoLevelContext count $"{{ a {{ id }} a {{%s{selections.ToString ()} }} }}"
     let actual = runOnSmallStack quickTimeout (fun () -> validateFieldSelectionMerging context)
     actual |> equals Success
+
+#nowarn "40"
+
+/// <summary>
+/// The context of the document in a schema whose field node returns the interface Node, implemented by the object types A, B
+/// and C, whose field child returns another node.
+/// </summary>
+let private getNodeContext (document : string) =
+    let rec nodeType : InterfaceDef<obj> =
+        DefineRec.Interface<obj> (
+            "Node",
+            fun () -> [
+                Define.Field ("id", StringType)
+                Define.Field ("name", StringType)
+                Define.Field ("child", Nullable nodeType)
+            ]
+        )
+    let types = [
+        for name in [| "A"; "B"; "C" |] do
+            Define.Object<obj>(
+                name,
+                [
+                    Define.Field ("id", StringType, (fun _ _ -> ""))
+                    Define.Field ("name", StringType, (fun _ _ -> ""))
+                    Define.Field ("child", Nullable nodeType, (fun _ _ -> Option<obj>.None))
+                ],
+                interfaces = [ nodeType ],
+                isTypeOf = (fun _ -> false)
+            )
+            :> NamedDef
+    ]
+    let queryType =
+        Define.Object<obj>("Query", [ Define.Field ("node", Nullable nodeType, (fun _ _ -> Option<obj>.None)) ])
+    getContextIn (Schema (queryType, config = { SchemaConfig.Default with Types = types })) document
+
+#warnon "40"
+
+[<Fact>]
+let ``Field merging of fields deep under many combinations of object types completes quickly`` () =
+    // The fields id are under every combination of the object types at the innermost seven levels, and the fields name under
+    // every combination at the six levels above the innermost seven. The types of node tell them apart at the outermost
+    // level, so an index of the fields by their object types has to start there: one that starts at the innermost level
+    // has the levels above it once for every combination, and each of the fields name visits all of them
+    let chain (depth : int) (bottom : string) =
+        String.replicate depth "child { " + bottom + String.replicate depth " }"
+    let rec underTypes (levels : int) (bottom : string) =
+        let selection =
+            if levels = 1 then
+                bottom
+            else
+                $"child {{ %s{underTypes (levels - 1) bottom} }}"
+        String.Join (" ", [| for name in [| "A"; "B"; "C" |] -> $"... on %s{name} {{ %s{selection} }}" |])
+    let ids = chain 111 (underTypes 7 "x: id")
+    let names = chain 105 (underTypes 6 (chain 7 "x: name"))
+    let context =
+        getNodeContext $"{{ node {{ ... on A {{ %s{ids} }} }} node {{ ... on B {{ %s{names} }} }} }}"
+    let actual = runOnSmallStack quickTimeout (fun () -> validateFieldSelectionMerging context)
+    actual |> equals Success
+
+[<Fact>]
+let ``Fragment type condition rule lists the object types of an interface once`` () =
+    // Listing the thousand object types that a selection on the interface can be of, again for each of the fragments in
+    // it, takes gigabytes
+    let field : FieldDef<obj> = Define.Field ("value", IntType, (fun _ _ -> 0))
+    let fragments = String.Join (" ", Seq.replicate 10_000 "... on T0 { id }")
+    let context = getItemsContext (Seq.replicate 1_000 field) $"fragment F on Item {{ %s{fragments} }}"
+    let struct (result, allocated) =
+        runIsolated (fun () -> allocatedBy (fun () -> validateFragmentSpreadIsPossible context))
+    result |> equals Success
+    Assert.InRange (allocated, 0L, allocationBudget)
 
 [<Fact>]
 let ``Field merging compares a field selected under an interface with the fields selected under its object types`` () =
@@ -1431,7 +1553,7 @@ let ``Input value rule reports the same first errors of a value in order whateve
                 reported ()
             )
         // One error beyond the limit is enough to know that validation reports too many
-        equals (limit, List.truncate (limit + 1) allErrors) (limit, List.truncate (limit + 1) limited)
+        equals (limit, List.truncate (limit + 1) allErrors) (limit, limited)
 
 /// The errors, up to the error limit, of a query whose variable $p has a default value with three errors, each of which
 /// every use of the variable reports for the argument that uses it
@@ -1532,33 +1654,44 @@ let ``Variables whose default value uses a variable are reported instead of foll
 let ``Field merging allows one alias for different composite types of one shape under different object types`` () =
     // Fields of different object types are never of the same object, so only the wrappers and the leaves of what they
     // select have to match, not the names of the composite types
-    let childType (name : string) (valueType : ScalarDefinition<'Value, 'Value>) (value : 'Value) =
-        Define.Object<obj>(name, [ Define.Field ("value", valueType, (fun _ _ -> value)) ])
-    let itemType = Define.Interface<obj> ("Item", [ Define.Field ("id", StringType) ])
-    let implementation (name : string) (child : ObjectDef<obj>) =
-        Define.Object<obj>(
-            name,
-            [ Define.Field ("id", StringType, (fun _ _ -> "")); Define.Field ("child", child, (fun _ _ -> obj ())) ],
-            interfaces = [ itemType ],
-            isTypeOf = (fun _ -> false)
-        )
-    let types = [
-        implementation "T0" (childType "C0" StringType "")
-        implementation "T1" (childType "C1" StringType "")
-        implementation "T2" (childType "C2" IntType 0)
-    ]
-    let queryType =
-        Define.Object<obj>("Query", [ Define.Field ("items", Nullable itemType, (fun _ _ -> Option<obj>.None)) ])
-    let schema = Schema (queryType, config = { SchemaConfig.Default with Types = List.ofSeq (Seq.cast<NamedDef> types) })
+    let child (typeName : string) (valueType : ScalarDefinition<'Value, 'Value>) (value : 'Value) =
+        let childType = Define.Object<obj>(typeName, [ Define.Field ("value", valueType, (fun _ _ -> value)) ])
+        Define.Field ("child", childType, (fun _ _ -> obj ()))
     let errorsOfSelecting (selections : string) =
         // The rule goes into the selection set of a field only when the field is selected more than once
-        getContextIn schema $"{{ items {{ %s{selections} }} items {{ id }} }}"
+        getItemsContext
+            [| child "C0" StringType ""; child "C1" StringType ""; child "C2" IntType 0 |]
+            $"{{ items {{ %s{selections} }} items {{ id }} }}"
         |> validateFieldSelectionMerging
     errorsOfSelecting "... on T0 { child { value } } ... on T1 { child { value } } ... on T0 { child { value } }"
     |> equals Success
     errorsOfSelecting "... on T0 { child { value } } ... on T2 { child { value } }"
     |> errorMessages
     |> equals [ differentReturnTypes "value" ]
+
+[<Fact>]
+let ``Field merging checks the fields under a field selected once below an alias of different composite types`` () =
+    // An alias of fields that return different composite types was an error in itself, whatever is selected below it. Since
+    // it is not any more, a conflict anywhere below it must not go unnoticed, even under a field that is selected only once
+    let textType =
+        Define.Object<obj>(
+            "Text",
+            [ Define.Field ("hello", StringType, (fun _ _ -> "")); Define.Field ("a", StringType, (fun _ _ -> "")) ]
+        )
+    let holderType = Define.Object<obj>("Holder", [ Define.Field ("only", textType, (fun _ _ -> obj ())) ])
+    let fields : FieldDef<obj>[] = [|
+        Define.Field ("child", holderType, (fun _ _ -> obj ()))
+        Define.Field ("child", textType, (fun _ _ -> obj ()))
+    |]
+    let errorsOfSelecting (selections : string) =
+        getItemsContext
+            fields
+            $"{{ items {{ ... on T0 {{ child {{ only {{ %s{selections} }} }} }} ... on T1 {{ child {{ hello }} }} }} items {{ id }} }}"
+        |> validateFieldSelectionMerging
+    errorsOfSelecting "x: hello x: a"
+    |> errorMessages
+    |> equals [ differentFields "x" ]
+    errorsOfSelecting "x: hello y: a" |> equals Success
 
 [<Fact>]
 let ``Collectors called by a collector share what is left of the error limit`` () =

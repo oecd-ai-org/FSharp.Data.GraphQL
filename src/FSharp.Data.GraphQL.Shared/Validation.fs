@@ -6,6 +6,7 @@ namespace FSharp.Data.GraphQL.Validation
 open System
 open System.Collections.Generic
 open System.Linq
+open System.Text.Json.Serialization
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Ast
 open FSharp.Data.GraphQL.Extensions
@@ -365,7 +366,7 @@ module Ast =
         struct (selection.Field, selection.FragmentOrParentType.Name, selection.FragmentType.IsSome)
 
     /// <summary>
-    /// Makes a check of a selected field run only once for a field that passes it.
+    /// Makes a check of a selected field, whose errors are all about the selection itself, run only once for each field.
     /// </summary>
     /// <remarks>
     /// <para>
@@ -373,28 +374,40 @@ module Ast =
     /// spreads times the size of a field, such as that of its arguments, and the document limits do not bound that product.
     /// </para>
     /// <para>
-    /// The selections of a field on one type pass or fail alike and differ only in the path, which a failure reports, so
-    /// a failing field is checked wherever it is selected.
+    /// The selections of a field on one type pass or fail alike and differ only in the path, so the errors of a field that
+    /// fails are reported for every selection of it, each with the path of the selection.
     /// </para>
     /// </remarks>
     let private checkOncePerField (check : SelectionInfo -> ValidationResult<GQLProblemDetails>) =
-        let passedFields = HashSet<struct (Field * string * bool)> (selectedFieldComparer)
+        let results = Dictionary<struct (Field * string * bool), ValidationResult<GQLProblemDetails>> (selectedFieldComparer)
         fun (selection : SelectionInfo) ->
             let field = selectedField selection
-            if passedFields.Contains field then
-                Success
-            else
+            match results.TryGetValue field with
+            | true, Success -> Success
+            | true, ValidationError errors ->
+                let path = Include (List.rev selection.Path)
+                errors
+                |> ErrorLimit.truncate
+                |> List.map (fun error -> { error with Path = path })
+                |> ValidationError
+            | false, _ ->
                 let result = check selection
-                if result.IsSuccess then
-                    passedFields.Add field |> ignore
+                results.Add (field, result)
                 result
 
     let private onAllSelections (ctx : ValidationContext) (onSelection : SelectionInfo -> ValidationResult<GQLProblemDetails>) =
         let check = checkOncePerField onSelection
-        let rec traverseSelections selection =
-            (check selection)
-            @@ (selection.SelectionSet
-                |> ValidationResult.collect traverseSelections)
+        let rec traverseSelections (selection : SelectionInfo) =
+            match selection.SelectionSet with
+            | [] -> check selection
+            | selectionSet ->
+                // A single collector gathers the errors of a field and those of the fields under it, so that they share the
+                // limit on errors: when their results are joined instead, every level can find as many errors as it allows
+                seq {
+                    check selection
+                    selectionSet |> ValidationResult.collect traverseSelections
+                }
+                |> ValidationResult.collect id
         ctx.Definitions
         |> ValidationResult.collect (fun def ->
             def.SelectionSet
@@ -931,25 +944,9 @@ module Ast =
                 else
                     Success)
 
-    let private typesAreApplicable (parentType : IntrospectionType, fragmentType : IntrospectionType) =
-        let parentPossibleTypes =
-            parentType.PossibleTypes
-            |> ValueOption.defaultValue [||]
-            |> Seq.vchoose _.Name
-            |> Seq.append (Seq.singleton parentType.Name)
-            |> Set.ofSeq
-        let fragmentPossibleTypes =
-            fragmentType.PossibleTypes
-            |> ValueOption.defaultValue [||]
-            |> Seq.vchoose _.Name
-            |> Seq.append (Seq.singleton fragmentType.Name)
-            |> Set.ofSeq
-        let applicableTypes = Set.intersect parentPossibleTypes fragmentPossibleTypes
-        applicableTypes.Count > 0
-
     /// <summary>
-    /// The object types of the selection sets that hold a field and the fields it is selected under, innermost first, with
-    /// none for a selection set of an interface or a union.
+    /// The object types of the selection sets that hold a field and the fields it is selected under, with none for a
+    /// selection set of an interface or a union.
     /// </summary>
     /// <remarks>
     /// <para>
@@ -965,8 +962,26 @@ module Ast =
         /// <param name="parent">The path of the field whose selection set holds the field of this path.</param>
         /// <param name="objectType">The object type of that selection set, none for an interface or a union.</param>
         (parent : ObjectTypePath voption, objectType : string voption) =
+
+        let length =
+            match parent with
+            | ValueSome (parent : ObjectTypePath) -> parent.Length + 1
+            | ValueNone -> 1
+
         member _.Parent = parent
         member _.ObjectType = objectType
+
+        /// The number of levels of the path
+        member _.Length : int = length
+
+        /// The object types of all the levels, the outermost one first
+        member this.ToArray () : string voption[] =
+            let objectTypes = Array.zeroCreate length
+            let mutable level = ValueSome this
+            while level.IsSome do
+                objectTypes[level.Value.Length - 1] <- level.Value.ObjectType
+                level <- level.Value.Parent
+            objectTypes
 
     /// <summary>
     /// A field selected under a response name, as <see cref="EarlierFields"/> keeps it.
@@ -981,7 +996,7 @@ module Ast =
     }
 
     /// <summary>
-    /// A node of <see cref="EarlierFields"/>: the fields whose paths lead to it through the same object types, innermost
+    /// A node of <see cref="EarlierFields"/>: the fields whose paths lead to it through the same object types, outermost
     /// level first.
     /// </summary>
     /// <remarks>
@@ -1039,31 +1054,33 @@ module Ast =
         /// The first field below the node whose path can be of the same object of a response as the rest of the path, and
         /// whose signature is not the given one, unless <paramref name="best"/> is an earlier field.
         /// </summary>
-        member this.FindConflict (path : ObjectTypePath voption, signature : int, best : IndexedField voption) =
+        /// <param name="path">The object types of the path, see <see cref="ObjectTypePath.ToArray"/>.</param>
+        /// <param name="level">The position in the path of the first level that is left.</param>
+        /// <param name="signature">The signature that the field must not have.</param>
+        /// <param name="best">The earliest field found so far.</param>
+        member this.FindConflict (path : string voption[], level : int, signature : int, best : IndexedField voption) =
             match this.FirstWithOtherSignature signature with
             | ValueNone -> best
             // Nothing below the node comes before the best field found
             | ValueSome earliest when best.IsSome && earliest.Order >= best.Value.Order -> best
-            | ValueSome earliest ->
-                match path with
-                | ValueNone -> ValueSome earliest
-                | ValueSome level ->
-                    let mutable best = best
-                    // Fields of different object types are never of the same object, whereas an interface or a union
-                    // allows every object type
-                    match objectChildren, level.ObjectType with
-                    | ValueSome children, ValueSome objectType ->
-                        match children.TryGetValue objectType with
-                        | true, child -> best <- child.FindConflict (level.Parent, signature, best)
-                        | false, _ -> ()
-                    | ValueSome children, ValueNone ->
-                        for child in children.Values do
-                            best <- child.FindConflict (level.Parent, signature, best)
-                    | ValueNone, _ -> ()
-                    match abstractChild with
-                    | ValueSome child -> best <- child.FindConflict (level.Parent, signature, best)
-                    | ValueNone -> ()
-                    best
+            | ValueSome earliest when level = path.Length -> ValueSome earliest
+            | ValueSome _ ->
+                let mutable best = best
+                // Fields of different object types are never of the same object, whereas an interface or a union
+                // allows every object type
+                match objectChildren, path[level] with
+                | ValueSome children, ValueSome objectType ->
+                    match children.TryGetValue objectType with
+                    | true, child -> best <- child.FindConflict (path, level + 1, signature, best)
+                    | false, _ -> ()
+                | ValueSome children, ValueNone ->
+                    for child in children.Values do
+                        best <- child.FindConflict (path, level + 1, signature, best)
+                | ValueNone, _ -> ()
+                match abstractChild with
+                | ValueSome child -> best <- child.FindConflict (path, level + 1, signature, best)
+                | ValueNone -> ()
+                best
 
     /// <summary>
     /// The fields of one response name found so far, indexed by the object types of their paths, so that a field is
@@ -1071,21 +1088,22 @@ module Ast =
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Two fields can be of the same object of a response unless a level of their paths names two different object types,
-    /// the levels counted from the innermost one: the index is a trie over those levels, with a node for the fields
-    /// selected under an interface or a union at a level, which can be of any object type.
+    /// Two fields can be of the same object of a response unless a level of their paths names two different object types:
+    /// the index is a trie over those levels, with a node for the fields selected under an interface or a union at a level,
+    /// which can be of any object type.
     /// </para>
     /// <para>
     /// Comparing a field with every earlier field instead takes time quadratic in the number of fields, even when the
     /// fields with other arguments are selected under different object types, and so cannot conflict.
     /// </para>
     /// <para>
-    /// The index does not make every document linear: a field selected under an interface or a union at an inner level can
-    /// be of the same object as the fields under any object type of that level, so finding its conflict visits all their
-    /// nodes that hold a field with another signature. A lookup can thus visit the nodes of all the earlier fields, and a
-    /// document with thousands of earlier fields and thousands of such lookups makes millions of visits. The selections that
-    /// a document may have, see <see cref="DocumentLimitsDefaults.MaxRecursiveSelections"/>, bound them to a fraction of a
-    /// second.
+    /// The index does not make every document linear: a field selected under an interface or a union at a level can be of
+    /// the same object as the fields under any object type of that level, so finding its conflict visits all their nodes
+    /// that hold a field with another signature. The levels are counted from the root of the operation, so a node stands for
+    /// at least one selection of the document, and a lookup visits no more nodes than the document has selections. Counted
+    /// from the innermost level, every field would have nodes of its own for all the levels above it. The selections that a
+    /// document may have, see <see cref="DocumentLimitsDefaults.MaxRecursiveSelections"/>, thus bound the visits of all the
+    /// lookups to a fraction of a second.
     /// </para>
     /// </remarks>
     [<Sealed>]
@@ -1093,21 +1111,19 @@ module Ast =
         let root = PathNode ()
         let mutable count = 0
 
-        /// Adds the field after those added so far
-        member _.Add (field : SelectionInfo, path : ObjectTypePath, signature : int) =
+        /// Adds the field with the object types of its path after those added so far
+        member _.Add (field : SelectionInfo, path : string voption[], signature : int) =
             let indexed = { Field = field; Signature = signature; Order = count }
             count <- count + 1
             let mutable node = root
             node.Record indexed
-            let mutable level = ValueSome path
-            while level.IsSome do
-                node <- node.GetOrAddChild level.Value.ObjectType
+            for objectType in path do
+                node <- node.GetOrAddChild objectType
                 node.Record indexed
-                level <- level.Value.Parent
 
         /// The earliest field added that can be of the same object as the field and has another signature
-        member _.FindConflict (path : ObjectTypePath, signature : int) =
-            root.FindConflict (ValueSome path, signature, ValueNone)
+        member _.FindConflict (path : string voption[], signature : int) =
+            root.FindConflict (path, 0, signature, ValueNone)
 
     /// <summary>
     /// The state of the field selection merging rule for one document.
@@ -1120,8 +1136,9 @@ module Ast =
         (maxErrors : int) =
 
         let paths = Dictionary<struct (ObjectTypePath voption * string voption), ObjectTypePath> ()
-        // The structural hash of F# covers only the first items of a list, so the names and arguments of fields are
-        // numbered through a sorted dictionary, once for every field of the document however often it is inlined
+        // The structural hash of F# forgets the first items of a long list, so thousands of lists can be made to share a hash
+        // code: the names and arguments of fields are numbered through a sorted dictionary instead, once for every field of
+        // the document however often it is inlined
         let signatures = SortedDictionary<struct (string * Argument list), int> (ComparisonIdentity.Structural)
         let fieldSignatures = Dictionary<Field, int> (HashIdentity.Reference)
 
@@ -1203,8 +1220,9 @@ module Ast =
                 if not (kinds.Add (struct (path, signature))) then
                     Success
                 else
-                    let conflicting = earlier.FindConflict (path, signature)
-                    earlier.Add (field, path, signature)
+                    let objectTypes = path.ToArray ()
+                    let conflicting = earlier.FindConflict (objectTypes, signature)
+                    earlier.Add (field, objectTypes, signature)
                     match conflicting with
                     | ValueNone -> Success
                     | ValueSome { Field = other } when String.Equals (other.Field.Name, field.Field.Name, StringComparison.Ordinal) ->
@@ -1256,8 +1274,17 @@ module Ast =
     /// reports: a group reports no more once its errors and those of the groups before it are more than that number, rather
     /// than as many as it would report on its own.
     /// </para>
+    /// <para>
+    /// The rule does not look at the fields under a field whose response name is selected once, although they can conflict
+    /// with each other: documents in which they do have always been accepted, such as one that selects <c>id</c> from two
+    /// types of a union when only one of them has a non-null <c>id</c>. Fields that return different composite types have
+    /// always been rejected instead, so all the fields under them are checked.
+    /// </para>
     /// </remarks>
-    let rec private fieldsCanMerge (state : FieldMergingState) (fields : struct (SelectionInfo * ObjectTypePath)[]) =
+    /// <param name="state">The state of the rule for the document.</param>
+    /// <param name="checksSingleFields">Whether the fields under a field with a response name of its own are checked.</param>
+    /// <param name="fields">The fields that share a response name.</param>
+    let rec private fieldsCanMerge (state : FieldMergingState) (checksSingleFields : bool) (fields : struct (SelectionInfo * ObjectTypePath)[]) =
         if state.IsOverBudget then
             Success
         else
@@ -1279,20 +1306,38 @@ module Ast =
             @@ (fieldsByShape
                 |> state.WithinBudget
                 |> ValidationResult.collect (fun fieldsOfShape ->
-                    seq {
-                        for struct (field, path) in fieldsOfShape do
-                            for selection in field.SelectionSet -> struct (selection, state.PathOf (ValueSome path, selection))
-                    }
-                    |> selectionsCanMerge state
+                    let struct (first, _) = Seq.head fieldsOfShape
+                    let returnDifferentTypes =
+                        fieldsOfShape
+                        |> Seq.exists (fun struct (field, _) -> field.FieldType <> first.FieldType)
+                    selectionSetsCanMerge state (checksSingleFields || returnDifferentTypes) fieldsOfShape
                 ))
 
-    /// Checks the fields of the selections that share a response name with another one
-    and private selectionsCanMerge (state : FieldMergingState) (selections : struct (SelectionInfo * ObjectTypePath) seq) =
+    /// Checks the fields that the fields select, all together
+    and private selectionSetsCanMerge
+        (state : FieldMergingState)
+        (checksSingleFields : bool)
+        (fields : struct (SelectionInfo * ObjectTypePath) seq)
+        =
+        seq {
+            for struct (field, path) in fields do
+                for selection in field.SelectionSet -> struct (selection, state.PathOf (ValueSome path, selection))
+        }
+        |> selectionsCanMerge state checksSingleFields
+
+    /// Checks the fields of the selections that share a response name
+    and private selectionsCanMerge
+        (state : FieldMergingState)
+        (checksSingleFields : bool)
+        (selections : struct (SelectionInfo * ObjectTypePath) seq)
+        =
         selections.ToLookup ((fun struct (field, _) -> field.AliasOrName), StringComparer.Ordinal)
         |> ValidationResult.collect (fun sameName ->
             match Seq.toArray sameName with
-            | [| _ |] -> Success
-            | fields -> fieldsCanMerge state fields
+            | [| _ |] when not checksSingleFields -> Success
+            // The field has nothing to be compared with, but the fields that it selects may conflict with each other
+            | [| _ |] as field -> selectionSetsCanMerge state checksSingleFields field
+            | fields -> fieldsCanMerge state checksSingleFields fields
         )
 
     /// The field selection merging rule, stopping once it has found more than the given number of errors.
@@ -1302,7 +1347,7 @@ module Ast =
         |> ValidationResult.collect (fun def ->
             def.SelectionSet
             |> Seq.map (fun selection -> struct (selection, state.PathOf (ValueNone, selection)))
-            |> selectionsCanMerge state
+            |> selectionsCanMerge state false
         )
 
     let internal validateFieldSelectionMerging (ctx : ValidationContext) =
@@ -1504,28 +1549,24 @@ module Ast =
                 odef.SelectionSet
                 |> ValidationResult.collect (checkFragmentTypeExistenceInSelection fragmentDefinitions ctx.Schema path))
 
-    let rec private checkFragmentOnCompositeType (selection : SelectionInfo) =
-        let fragmentTypeValid =
-            match selection.FragmentType with
-            | ValueSome fragType ->
-                match fragType.Kind with
-                | TypeKind.UNION
-                | TypeKind.OBJECT
-                | TypeKind.INTERFACE -> Success
-                | _ when selection.FragmentSpreadName.IsSome ->
-                    AstError.AsResult (
-                        $"Fragment '%s{selection.FragmentSpreadName.Value}' has type kind %s{fragType.Kind.ToString ()}, but fragments can only be defined in UNION, OBJECT or INTERFACE types.",
-                        selection.Path
-                    )
-                | _ ->
-                    AstError.AsResult (
-                        $"Inline fragment has type kind %s{fragType.Kind.ToString ()}, but fragments can only be defined in UNION, OBJECT or INTERFACE types.",
-                        selection.Path
-                    )
-            | ValueNone -> Success
-        fragmentTypeValid
-        @@ (selection.SelectionSet
-            |> ValidationResult.collect checkFragmentOnCompositeType)
+    let private checkFragmentOnCompositeType (selection : SelectionInfo) =
+        match selection.FragmentType with
+        | ValueSome fragType ->
+            match fragType.Kind with
+            | TypeKind.UNION
+            | TypeKind.OBJECT
+            | TypeKind.INTERFACE -> Success
+            | _ when selection.FragmentSpreadName.IsSome ->
+                AstError.AsResult (
+                    $"Fragment '%s{selection.FragmentSpreadName.Value}' has type kind %s{fragType.Kind.ToString ()}, but fragments can only be defined in UNION, OBJECT or INTERFACE types.",
+                    selection.Path
+                )
+            | _ ->
+                AstError.AsResult (
+                    $"Inline fragment has type kind %s{fragType.Kind.ToString ()}, but fragments can only be defined in UNION, OBJECT or INTERFACE types.",
+                    selection.Path
+                )
+        | ValueNone -> Success
 
     let internal validateFragmentsOnCompositeTypes (ctx : ValidationContext) = onAllSelections ctx checkFragmentOnCompositeType
 
@@ -1603,8 +1644,41 @@ module Ast =
                 Success
         )
 
-    let private checkFragmentSpreadIsPossibleInSelection (path : FieldPath, parentType : IntrospectionType, fragmentType : IntrospectionType) =
-        if not (typesAreApplicable (parentType, fragmentType)) then
+    /// <summary>
+    /// The names of the types that an object of a type can be taken for: the type itself and its possible types.
+    /// </summary>
+    /// <remarks>
+    /// An interface may have thousands of possible types, so they are listed once for every type of the schema instead of for
+    /// every fragment.
+    /// </remarks>
+    [<Sealed>]
+    type private PossibleTypeNames () =
+        let namesByType = Dictionary<string, HashSet<string>> (StringComparer.Ordinal)
+
+        let namesOf (introspectionType : IntrospectionType) =
+            match namesByType.TryGetValue introspectionType.Name with
+            | true, names -> names
+            | false, _ ->
+                let names = HashSet<string> (StringComparer.Ordinal)
+                names.Add introspectionType.Name |> ignore
+                for possibleType in introspectionType.PossibleTypes |> ValueOption.defaultValue [||] do
+                    possibleType.Name
+                    |> ValueOption.iter (names.Add >> ignore)
+                namesByType.Add (introspectionType.Name, names)
+                names
+
+        /// Whether an object can be of both types
+        member _.Overlap (first : IntrospectionType, second : IntrospectionType) =
+            let first = namesOf first
+            let second = namesOf second
+            // The set given to Overlaps is gone through, so it is the smaller one
+            if first.Count < second.Count then second.Overlaps first else first.Overlaps second
+
+    let private checkFragmentSpreadIsPossibleInSelection
+        (possibleTypes : PossibleTypeNames)
+        (path : FieldPath, parentType : IntrospectionType, fragmentType : IntrospectionType)
+        =
+        if not (possibleTypes.Overlap (parentType, fragmentType)) then
             AstError.AsResult (
                 $"Fragment type condition '%s{fragmentType.Name}' is not applicable to the parent type of the field '%s{parentType.Name}'.",
                 path
@@ -1620,11 +1694,13 @@ module Ast =
             | _ -> acc)
 
     let internal validateFragmentSpreadIsPossible (ctx : ValidationContext) =
+        let possibleTypes = PossibleTypeNames ()
         ctx.Definitions
         |> ValidationResult.collect (fun def ->
             def.SelectionSet
             |> getFragmentAndParentTypes
-            |> ValidationResult.collect (checkFragmentSpreadIsPossibleInSelection))
+            |> ValidationResult.collect (checkFragmentSpreadIsPossibleInSelection possibleTypes)
+        )
 
     /// The scalar types a string literal cannot be coerced to
     let private nonStringScalars = [| "Int"; "Float"; "Boolean" |]
@@ -1908,8 +1984,7 @@ module Ast =
 
         member _.Schema = schemaInfo
 
-        /// The variables used in a value, each with the name of the argument or input field it is first used in, when the
-        /// value can be coerced to the type apart from them, and nothing when it cannot.
+        /// The input type of the variable, if the schema defines it
         member _.TryGetVariableType (definition : VariableDefinition) =
             match variableTypes.TryGetValue definition with
             | true, found -> found
@@ -1918,6 +1993,8 @@ module Ast =
                 variableTypes.Add (definition, found)
                 found
 
+        /// The variables used in a value, each with the name of the argument or input field it is first used in, when the
+        /// value can be coerced to the type apart from them, and nothing when it cannot.
         member _.TryGetVariableUsages (typeRef : IntrospectionTypeRef, name : string, value : InputValue) =
             let key = struct (value, typeRef)
             match variableUsages.TryGetValue key with

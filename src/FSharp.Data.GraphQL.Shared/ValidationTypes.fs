@@ -68,6 +68,12 @@ module internal ErrorLimit =
     /// <param name="limit">The number of errors beyond which collecting stops.</param>
     let set (limit : int) = limits.Value <- limit
 
+    /// The first errors of the list, up to the one that exceeds the limit
+    let truncate (errors : 'Err list) =
+        match current () with
+        | Int32.MaxValue -> errors
+        | limit -> errors |> List.truncate (limit + 1)
+
 module ValidationResult =
 
     let (@@) (res1 : ValidationResult<'Err>) (res2 : ValidationResult<'Err>) : ValidationResult<'Err> =
@@ -84,7 +90,8 @@ module ValidationResult =
     /// While validation of a document is running, the sequence is not called any further once more errors than validation
     /// reports are accumulated: the errors after them cannot change the result. The collectors called for the items share
     /// what is left of the limit, so that together with the errors already accumulated they exceed it by one at most,
-    /// instead of each of them finding as many errors as the limit on its own.
+    /// instead of each of them finding as many errors as the limit on its own. The results joined with <c>@@</c> do not share
+    /// it: each of them can hold as many errors as the limit allows.
     /// </remarks>
     let collect (f : 'T -> ValidationResult<'Err>) (xs : 'T seq) : ValidationResult<'Err> =
         // Appending to the accumulated list with @@ copies it on every step,
