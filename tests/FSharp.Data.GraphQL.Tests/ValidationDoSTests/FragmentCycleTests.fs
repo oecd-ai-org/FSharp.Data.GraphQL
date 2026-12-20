@@ -76,9 +76,10 @@ let ``Subscription root field rule collects a fragment spread twice only once`` 
 
 [<Fact>]
 let ``Subscription root field rule does not overflow the stack on a ring of deeply nested fragments`` () =
-    // The ring is about as large as the selection limit allows: the fragments count once as definitions and once more for the
-    // operation that follows their cycle
-    let size = 99
+    // The ring is as large as can be without the cycle errors alone exceeding the error limit, which would end validation
+    // before the rules that follow the spreads, and about as deeply nested as the selection limit then allows: the fragments
+    // count once as definitions and once more for the operation that follows their cycle
+    let size = DocumentLimitsDefaults.MaxValidationErrors - 1
     let nesting = 120
     let errors =
         runIsolated (fun () ->

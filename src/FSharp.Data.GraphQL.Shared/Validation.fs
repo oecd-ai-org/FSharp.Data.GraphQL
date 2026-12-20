@@ -1799,7 +1799,8 @@ module Ast =
             | VariableName varName ->
                 match varNamesAndTypeRefs.TryFind (varName) with
                 | Some (varDef, variableTypeRef) ->
-                    let err =
+                    // Built only when the usage is not allowed
+                    let err () =
                         AstError.AsResult (
                             $"A variable '$%s{varName}' can not be used in its reference. The type of the variable definition is not compatible with the type of its reference.",
                             path
@@ -1818,15 +1819,15 @@ module Ast =
                                 not hasNonNullVariableDefaultValue
                                 && not hasLocationDefaultValue
                             then
-                                err
+                                err ()
                             else
                                 let nullableLocationType = locationTypeRef.OfType.Value
                                 if not (areTypesCompatible variableTypeRef nullableLocationType) then
-                                    err
+                                    err ()
                                 else
                                     Success
                         elif not (areTypesCompatible variableTypeRef locationTypeRef) then
-                            err
+                            err ()
                         else
                             Success
                     | ValueNone -> Success
@@ -2089,10 +2090,18 @@ module Ast =
         validateVariableUsagesAllowed
     ]
 
-    /// Runs all validations against the document, unless the document exceeds the size limits.
+    /// <summary>
+    /// Runs all validations against the document, unless the document exceeds the size limits,
+    /// and stops once more than <paramref name="maxErrors"/> errors are found.
+    /// </summary>
+    /// <remarks>
+    /// Like graphql-js, the result then holds the first <paramref name="maxErrors"/> errors followed by an error saying
+    /// that validation was aborted.
+    /// </remarks>
     let internal validateDocumentWithLimits
         (maxRecursiveSelections : int)
         (maxNestingDepth : int)
+        (maxErrors : int)
         (schema : IntrospectionSchema)
         (ast : Document)
         =
@@ -2101,13 +2110,23 @@ module Ast =
         | Success ->
             let schemaInfo = SchemaInfo.FromIntrospectionSchema (schema)
             let context = getValidationContext schemaInfo ast
-            allValidations
-            |> ValidationResult.collect (fun validate -> validate context)
+            // Both a rule and the collection of the errors of all the rules stop once more errors are found than are reported, so
+            // that the thousands of errors that a small document can cause are not built, as in a field with many unknown
+            // arguments selected by many fragment spreads
+            use _ = ErrorLimit.within maxErrors
+            match allValidations |> ValidationResult.collect (fun validate -> validate context) with
+            | ValidationError errors when errors.Length > maxErrors ->
+                ValidationError [
+                    yield! List.take maxErrors errors
+                    AstError.Create "Too many validation errors, error limit reached. Validation aborted."
+                ]
+            | result -> result
 
     /// Run all available Ast validations against the given Document and IntrospectionSchema
     let validateDocument (schema : IntrospectionSchema) (ast : Document) =
         validateDocumentWithLimits
             DocumentLimitsDefaults.MaxRecursiveSelections
             DocumentLimitsDefaults.MaxNestingDepth
+            DocumentLimitsDefaults.MaxValidationErrors
             schema
             ast

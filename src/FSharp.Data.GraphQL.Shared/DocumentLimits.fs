@@ -27,3 +27,7 @@ module DocumentLimitsDefaults =
     /// </summary>
     [<Literal>]
     let MaxRecursiveSelections = 25_000
+
+    /// The maximum number of errors that the validation of a document reports before it stops.
+    [<Literal>]
+    let MaxValidationErrors = 100
