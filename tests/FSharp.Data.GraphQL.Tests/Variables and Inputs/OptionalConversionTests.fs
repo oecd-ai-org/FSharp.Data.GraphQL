@@ -50,6 +50,16 @@ let ``The value of a value option is taken out or put into an option`` () =
     |]
 
 [<Fact>]
+let ``An option is changed into the option of the other kind and not wrapped into it when the output type holds objects`` () =
+    // An option is a value of the type obj as well
+    ensureConversions [|
+        struct (box (Some (box 3)), typeof<voption<obj>>, box (ValueSome (box 3)))
+        struct (box (ValueSome (box 3)), typeof<option<obj>>, box (Some (box 3)))
+        struct (box (box 3), typeof<voption<obj>>, box (ValueSome (box 3)))
+        struct (box (box 3), typeof<option<obj>>, box (Some (box 3)))
+    |]
+
+[<Fact>]
 let ``An option that a scalar gives is put into the option that holds it and taken out of it`` () =
     ensureConversions [|
         // The type of a scalar may be an option, so the option of its nullable definition is the option of an option
