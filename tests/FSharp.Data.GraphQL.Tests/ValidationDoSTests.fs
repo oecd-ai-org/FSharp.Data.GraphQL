@@ -152,7 +152,8 @@ let ``Subscription root field rule terminates on a fragment that spreads itself`
     let actual =
         runIsolated (fun () ->
             AstValidationTests.getContext "subscription S { ...F } fragment F on Subscription { ...F }"
-            |> validateSubscriptionSingleRootField)
+            |> validateSubscriptionSingleRootField
+        )
     actual |> equals Success
 
 [<Fact>]
@@ -163,7 +164,8 @@ let ``Subscription root field rule terminates on fragments that spread each othe
                 """subscription S { ... on Subscription { ...A } }
 fragment A on Subscription { ping ...B }
 fragment B on Subscription { ...A }"""
-            |> validateSubscriptionSingleRootField)
+            |> validateSubscriptionSingleRootField
+        )
     actual |> equals Success
 
 [<Fact>]
@@ -187,16 +189,18 @@ let ``Subscription root field rule collects a fragment spread twice only once`` 
 [<Fact>]
 let ``Rules that follow fragment spreads do not overflow the stack on a ring of deeply nested fragments`` () =
     // The ring is as large as can be without the cycle errors alone exceeding the error limit, which would end validation
-    // before the rules that follow the spreads, and as deeply nested as the document limits allow
+    // before the rules that follow the spreads, and about as deeply nested as the selection limit then allows: the fragments
+    // count once as definitions and once more for the operation that follows their cycle
     let size = DocumentLimitsDefaults.MaxValidationErrors - 1
-    let nesting = DocumentLimitsDefaults.MaxNestingDepth - 1
+    let nesting = 120
     let cyclicReferences = [ for i in 0 .. size - 1 -> cyclicReference $"F%i{i}" ]
     let validateRing operation typeName =
         runIsolated (fun () ->
             fragmentRing operation typeName size nesting
             |> Parser.parse
             |> validateDocument AstValidationTests.schema.Introspected
-            |> errorMessages)
+            |> errorMessages
+        )
     // The subscription root field rule follows the spreads of the operation even when the cycle makes it invalid
     validateRing "subscription S { ...F0 }" AstValidationTests.Subscription.Name
     |> equals cyclicReferences
@@ -208,11 +212,19 @@ let ``Rules that follow fragment spreads do not overflow the stack on a ring of 
     ]
 
 [<Fact>]
+let ``Validation reports no field without a selection set for one that only spreads a cycle`` () =
+    // The spread of a fragment that forms a cycle is not inlined, so the inlined selection set of `me` is empty
+    validate "{ me { ...F } } fragment F on User { id ...F }"
+    |> errorMessages
+    |> equals [ cyclicReference "F" ]
+
+[<Fact>]
 let ``Executor rejects a cyclic fragment in an unselected subscription instead of crashing`` () =
     let executor = Executor (schema)
     let result =
         runIsolated (fun () ->
-            executor.CreateExecutionPlan ("query Q { hello } subscription S { ...F } fragment F on Query { ...F }", operationName = "Q"))
+            executor.CreateExecutionPlan ("query Q { hello } subscription S { ...F } fragment F on Query { ...F }", operationName = "Q")
+        )
     match result with
     | Ok _ -> fail "Expected the execution plan to be rejected."
     | Error (struct (_, errors)) -> errors |> hasError (cyclicReference "F")
@@ -258,6 +270,27 @@ let ``Validation of fragments that all spread each other completes quickly`` () 
     errors
     |> contains "A variable '$unused' is not used in operation 'Q'. Every variable must be used."
     |> ignore
+
+[<Fact>]
+let ``Document size counts all the fragments for every operation that reaches a cycle`` () =
+    let document =
+        "query A { ...X } query B { ...C } query D { a } \
+         fragment X on Query { a ...C } fragment C on Query { b ...C } fragment Y on Query { c d e }"
+    let struct (selections, _) = measureDocument Int64.MaxValue (Parser.parse document)
+    // The fragments have two, two and three selections, seven in all. A spreads the two of X, and reaches the cycle through
+    // it, so it counts the seven as well; B spreads the cycle itself, and D has one selection
+    selections |> equals (int64 ((1 + 2 + 7) + (1 + 7) + 1 + 7))
+
+[<Theory>]
+[<InlineData("subscription { ...C }", "a")>]
+[<InlineData("query($v: Int) { ...C }", "list(x: [$v])")>]
+let ``Many operations spreading a cycle of many selections are rejected`` (operation : string) (field : string) =
+    // The spreads of a cycle are not inlined, yet some rules follow them for every operation
+    let operations = String.Join (" ", Seq.replicate 12_000 operation)
+    let spreads = String.Join (" ", Seq.replicate 12_000 "...C")
+    let document = Parser.parse $"%s{operations} fragment C on Query {{ %s{field} %s{spreads} }}"
+    runIsolated (fun () -> validateDocument introspectionSchema document |> errorMessages)
+    |> equals [ tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections ]
 
 let private apolloQuery =
     """query {
@@ -328,7 +361,8 @@ let ``Fragment bomb is rejected quickly`` () =
     let errors =
         runIsolated (fun () ->
             validate (fragmentBomb "query Q { ...F0 }" 20)
-            |> errorMessages)
+            |> errorMessages
+        )
     errors
     |> equals [ tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections ]
 
@@ -466,7 +500,8 @@ let ``Collecting validation errors stops once the limit is exceeded`` () =
         [ 1..1_000 ]
         |> ValidationResult.collect (fun i ->
             called.Value <- called.Value + 1
-            AstError.AsResult $"error %i{i}")
+            AstError.AsResult $"error %i{i}"
+        )
     result
     |> errorMessages
     |> equals [ "error 1"; "error 2"; "error 3"; "error 4" ]
@@ -496,7 +531,9 @@ let ``Validation of many unknown arguments selected by many fragment spreads doe
         runIsolated (fun () ->
             allocatedBy (fun () ->
                 validateDocument introspectionSchema document
-                |> errorMessages))
+                |> errorMessages
+            )
+        )
     errors
     |> List.length
     |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
@@ -525,7 +562,9 @@ let ``Validation of duplicate arguments selected by many fragment spreads stays 
         runIsolated (fun () ->
             allocatedBy (fun () ->
                 validateDocument introspectionSchema document
-                |> errorMessages))
+                |> errorMessages
+            )
+        )
     errors
     |> List.length
     |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
@@ -578,14 +617,36 @@ let ``Validation checks a field that a document built in code reuses on another 
     |> equals [ "Field 'id' is not defined in schema type 'Query'." ]
 
 [<Fact>]
-let ``Document size counts the directives of selections`` () =
+let ``Document size counts the directives of selections and their arguments`` () =
     let document =
         "{ a @include(if: true) @skip(if: false) ... @include(if: true) { b } ...F @include(if: true) } \
          fragment F on Query { c @include(if: true) }"
     let struct (selections, _) = measureDocument Int64.MaxValue (Parser.parse document)
     // The operation: a with two directives, the inline fragment with one and its b, the spread with one and the c with one
-    // that it inlines. The fragment definition: c with one directive
-    selections |> equals 12L
+    // that it inlines, each directive with an argument. The fragment definition: c with one directive and its argument
+    selections |> equals 18L
+
+let nestingDepths : TheoryData<string, int> =
+    TheoryData<string, int> [|
+        // The selection set of the field adds a level, and the list in it three more
+        struct ("{ field { list(x: [[[1]]]) } }", 5)
+        struct ("{ list(x: { a: [{ b: [] }] }) }", 5)
+        struct ("{ a @include(if: [[true]]) }", 3)
+        struct ("{ ... @include(if: [[true]]) { a } }", 3)
+        // The spread adds a level to those of the argument in the fragment
+        struct ("{ ...F } fragment F on Query { list(x: [[1]]) }", 4)
+        struct ("query @include(if: [[[true]]]) { a }", 3)
+        struct ("fragment F on Query @include(if: [[[true]]]) { a }", 3)
+        struct ("query($a: Int = [[[1]]]) { a }", 3)
+        // Two lists, each of them and their items not null
+        struct ("query($a: [[Int!]!]!) { a }", 5)
+    |]
+
+[<Theory>]
+[<MemberData(nameof nestingDepths)>]
+let ``Document nesting counts everything that nests`` (document : string) (expected : int) =
+    let struct (_, depth) = measureDocument Int64.MaxValue (Parser.parse document)
+    depth |> equals expected
 
 [<Fact>]
 let ``Directives of a fragment spread many times are rejected`` () =
@@ -596,6 +657,17 @@ let ``Directives of a fragment spread many times are rejected`` () =
     runIsolated (fun () -> validateDocument introspectionSchema document |> errorMessages)
     |> equals [ tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections ]
 
+[<Theory>]
+[<InlineData "a @nope(%s)">]
+[<InlineData "... @defer(%s) { a }">]
+let ``Directive arguments of a fragment spread many times are rejected`` (selection : string) =
+    let arguments = String.Join (" ", Seq.init 10_000 (fun i -> $"a%i{i}: 1"))
+    let spreads = String.Join (" ", Seq.replicate 1_000 "...F")
+    let selection = selection.Replace ("%s", arguments, StringComparison.Ordinal)
+    let document = Parser.parse $"{{ %s{spreads} }} fragment F on Query {{ %s{selection} }}"
+    runIsolated (fun () -> validateDocument introspectionSchema document |> errorMessages)
+    |> equals [ tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections ]
+
 [<Fact>]
 let ``Validation reporting fifty thousand errors completes quickly`` () =
     let fields = [ for i in 0..49_999 -> $"zz%i{i}" ] |> String.concat " "
@@ -603,7 +675,8 @@ let ``Validation reporting fifty thousand errors completes quickly`` () =
     let errors =
         runIsolated (fun () ->
             validateDocumentWithLimits Int32.MaxValue 128 Int32.MaxValue introspectionSchema document
-            |> errorMessages)
+            |> errorMessages
+        )
     errors |> List.length |> equals 50_000
 
 [<Fact>]
@@ -639,7 +712,8 @@ let ``Invalid defaults of variables are not searched for a field that references
     let fields = String.Join (" ", Seq.init 10_000 (fun i -> $"f%i{i}: a"))
     runIsolated (fun () ->
         getContext $"query(%s{definitions}) {{ ...F }} fragment F on Query {{ %s{fields} }}"
-        |> validateInputValues)
+        |> validateInputValues
+    )
     |> equals Success
 
 [<Fact>]
@@ -652,6 +726,58 @@ let ``Invalid variable defaults do not check the literals of a shared field agai
         runIsolated (fun () -> allocatedBy (fun () -> validateInputValues context))
     result |> errorMessages |> List.length |> equals 1_000
     Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
+
+[<Fact>]
+let ``Invalid defaults of variables are searched once for a field that many spreads select`` () =
+    // The smaller of the two sets is searched, and both are large: the variables with an invalid default and those used
+    let definitions = String.Join (", ", Seq.init 20_000 (fun i -> $"$w%i{i}: Int = \"x\""))
+    let values = String.Join (", ", Seq.init 20_000 (fun i -> $"$v%i{i}"))
+    let spreads = String.Join (" ", Seq.replicate 24_000 "...F")
+    let context = getContext $"query(%s{definitions}) {{ %s{spreads} }} fragment F on Query {{ list(x: [%s{values}]) }}"
+    runIsolated (fun () -> validateInputValues context)
+    |> equals Success
+
+[<Fact>]
+let ``Validation of many operations completes quickly`` () =
+    // Counting every operation name against all definitions is quadratic in the number of operations
+    let document = StringBuilder ()
+    for i in 0..23_999 do
+        document.AppendLine $"query Q%i{i} {{ a }}" |> ignore
+    let actual = runIsolated (fun () -> validate (document.ToString ()))
+    actual |> equals Success
+
+[<Fact>]
+let ``Operation name uniqueness ignores a fragment with the same name`` () =
+    let actual = validate "query A { ...A } fragment A on Query { a }"
+    actual |> equals Success
+
+[<Fact>]
+let ``Operation name uniqueness reports each duplicated name once in definition order`` () =
+    let actual =
+        getContext "query B { a } query A { a } query B { b } query A { c } query B { d }"
+        |> validateOperationNameUniqueness
+    actual
+    |> errorMessages
+    |> equals [
+        "Operation 'B' has 3 definitions. Each operation name must be unique."
+        "Operation 'A' has 2 definitions. Each operation name must be unique."
+    ]
+
+[<Fact>]
+let ``Variable uniqueness compares the names of variables and not their types and default values`` () =
+    getContext "query($a: Int, $b: Int, $a: String, $a: Int = 1) { hello }"
+    |> validateVariableUniqueness
+    |> errorMessages
+    |> equals [ "A variable '$a' is declared 3 times in the operation. Variables must be unique in their operations." ]
+
+[<Fact>]
+let ``Variable uniqueness of many variables with the same hash code completes quickly`` () =
+    // The hash code of a list forgets its first item after thirty-two more of them
+    let tail = String.Join (", ", Seq.replicate 32 "1")
+    let definitions = String.Join (", ", Seq.init 10_000 (fun i -> $"$v: [Int] = [%i{i}, %s{tail}]"))
+    let context = getContext $"query(%s{definitions}) {{ list(x: $v) }}"
+    runIsolated (fun () -> validateVariableUniqueness context |> errorMessages)
+    |> equals [ "A variable '$v' is declared 10000 times in the operation. Variables must be unique in their operations." ]
 
 [<Fact>]
 let ``Unused variable rule completes quickly for many variables and values`` () =

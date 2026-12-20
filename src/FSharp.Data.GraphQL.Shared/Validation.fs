@@ -351,11 +351,13 @@ module Ast =
             // The netstandard2.0 build has no System.HashCode, so the hash is that of a tuple of the parts
             (fun struct (field, typeName, inFragment) ->
                 let parts = struct (LanguagePrimitives.PhysicalHash field, StringComparer.Ordinal.GetHashCode typeName, inFragment)
-                parts.GetHashCode ())
+                parts.GetHashCode ()
+            )
             (fun struct (field, typeName, inFragment) struct (otherField, otherTypeName, otherInFragment) ->
                 LanguagePrimitives.PhysicalEquality field otherField
                 && inFragment = otherInFragment
-                && String.Equals (typeName, otherTypeName, StringComparison.Ordinal))
+                && String.Equals (typeName, otherTypeName, StringComparison.Ordinal)
+            )
 
     let private selectedField (selection : SelectionInfo) =
         struct (selection.Field, selection.FragmentOrParentType.Name, selection.FragmentType.IsSome)
@@ -504,13 +506,68 @@ module Ast =
     /// The size of a selection set before its fragment spreads are inlined.
     [<Struct>]
     type private SelectionSetShape = {
-        /// The number of fields, inline fragments and fragment spreads, nested ones included, and of their directives.
+        /// The number of fields, inline fragments and fragment spreads, nested ones included, of their directives and of the arguments of those.
         Selections : int64
-        /// The deepest nesting level; the selection set itself is level 1, and each field selection set, inline fragment and fragment spread adds one.
+        /// The deepest nesting level; the selection set itself is level 1, and each field selection set, inline fragment, fragment spread, and list or object of an argument adds one.
         Depth : int
         /// The fragment spreads with the level of the selection set that contains each of them.
         Spreads : struct (string * int)[]
     }
+
+    /// Whether the value is a list or an object, which hold other values
+    let private holdsValues (value : InputValue) =
+        match value with
+        | ListValue _
+        | ObjectValue _ -> true
+        | _ -> false
+
+    /// The number of lists and objects that hold one another in the value, found with a stack instead of by recursion
+    let private valueDepth (value : InputValue) =
+        let mutable deepest = 0
+        if holdsValues value then
+            // Only lists and objects are put on the stack, so a list of many numbers takes no memory here
+            let pending = Stack<struct (InputValue * int)> ()
+            pending.Push (struct (value, 1))
+            while pending.Count > 0 do
+                let struct (current, depth) = pending.Pop ()
+                deepest <- max deepest depth
+                match current with
+                | ListValue items ->
+                    for item in items do
+                        if holdsValues item then
+                            pending.Push (struct (item, depth + 1))
+                | ObjectValue fields ->
+                    for KeyValue (_, field) in fields do
+                        if holdsValues field then
+                            pending.Push (struct (field, depth + 1))
+                | _ -> ()
+        deepest
+
+    let private argumentsDepth (arguments : Argument list) =
+        let mutable deepest = 0
+        for argument in arguments do
+            deepest <- max deepest (valueDepth argument.Value)
+        deepest
+
+    let private directivesDepth (directives : Directive list) =
+        let mutable deepest = 0
+        for directive in directives do
+            deepest <- max deepest (argumentsDepth directive.Arguments)
+        deepest
+
+    /// The number of list and non-null types around the named type
+    let private typeDepth (inputType : InputType) =
+        let mutable current = inputType
+        let mutable depth = 0
+        let mutable isNamed = false
+        while not isNamed do
+            match current with
+            | ListType inner
+            | NonNullType inner ->
+                current <- inner
+                depth <- depth + 1
+            | NamedType _ -> isNamed <- true
+        depth
 
     // Iterative, so a deeply nested document cannot overflow the stack here
     let private getSelectionSetShape (root : Selection list) =
@@ -524,18 +581,19 @@ module Ast =
             if not selectionSet.IsEmpty && level > depth then
                 depth <- level
             for selection in selectionSet do
-                // The directives of a selection are validated wherever a spread brings it, so they count along with it
+                selections <- selections + 1L
+                // The directives of a selection are validated with their arguments wherever a spread brings it, so both count
+                // along with it. The arguments of a field do not: a valid field has no more of them than the schema defines
+                for directive in selection.Directives do
+                    selections <- selections + 1L + int64 directive.Arguments.Length
+                depth <- max depth (level + directivesDepth selection.Directives)
                 match selection with
                 | Field field ->
-                    selections <- selections + 1L + int64 field.Directives.Length
+                    depth <- max depth (level + argumentsDepth field.Arguments)
                     if not field.SelectionSet.IsEmpty then
                         pending.Push (struct (field.SelectionSet, level + 1))
-                | InlineFragment fragment ->
-                    selections <- selections + 1L + int64 fragment.Directives.Length
-                    pending.Push (struct (fragment.SelectionSet, level + 1))
-                | FragmentSpread spread ->
-                    selections <- selections + 1L + int64 spread.Directives.Length
-                    spreads.Add (struct (spread.Name, level))
+                | InlineFragment fragment -> pending.Push (struct (fragment.SelectionSet, level + 1))
+                | FragmentSpread spread -> spreads.Add (struct (spread.Name, level))
         { Selections = selections; Depth = depth; Spreads = spreads.ToArray () }
 
     let private getFragmentShapes (fragments : Dictionary<string, FragmentDefinition>) =
@@ -631,32 +689,16 @@ module Ast =
     let private addSaturated (cap : int64) (total : int64) (count : int64) =
         if count >= cap - total then cap else total + count
 
-    /// The number of lists and objects that hold one another in the value, found with a stack instead of by recursion
-    let private valueDepth (value : InputValue) =
-        let pending = Stack<struct (InputValue * int)> ()
-        pending.Push (struct (value, 0))
-        let mutable deepest = 0
-        while pending.Count > 0 do
-            let struct (current, depth) = pending.Pop ()
-            deepest <- max deepest depth
-            match current with
-            | ListValue values ->
-                for item in values do
-                    pending.Push (struct (item, depth + 1))
-            | ObjectValue fields ->
-                for KeyValue (_, field) in fields do
-                    pending.Push (struct (field, depth + 1))
-            | _ -> ()
-        deepest
-
     /// <summary>
-    /// The number of selections, counting their directives, and the nesting depth that validating the document inlines, the
-    /// number saturated at <paramref name="selectionCap"/>.
+    /// The number of selections, counting their directives and the arguments of those, and the nesting depth that validating
+    /// the document inlines, the number saturated at <paramref name="selectionCap"/>.
     /// </summary>
     /// <remarks>
     /// <para>
     /// Every operation and fragment definition is counted with its fragment spreads inlined, as
-    /// <see cref="getValidationContext"/> builds them. Spreads of fragments that form a cycle are not inlined.
+    /// <see cref="getValidationContext"/> builds them. Spreads of fragments that form a cycle are not inlined, but some rules
+    /// follow them for each operation, visiting every fragment once, so an operation that reaches a cycle also counts all the
+    /// fragments of the document once.
     /// </para>
     /// <para>
     /// The count of each fragment is computed once (as in Apollo Server's <c>RecursiveSelectionsLimit</c> rule),
@@ -670,19 +712,26 @@ module Ast =
             |> getFragmentsByName
             |> getFragmentShapes
         let cyclic = findCyclicFragments shapes
+        let allFragmentSelections =
+            (0L, shapes.Values)
+            ||> Seq.fold (fun total shape -> addSaturated selectionCap total shape.Selections)
         let isInlined name = shapes.ContainsKey name && not (cyclic.Contains name)
-        let inlined = Dictionary<string, struct (int64 * int)> (shapes.Count, StringComparer.Ordinal)
+        let inlined = Dictionary<string, struct (int64 * int * bool)> (shapes.Count, StringComparer.Ordinal)
         // Requires the inlined size of every inlined spread target to be known already
         let inlineSpreads (shape : SelectionSetShape) =
             let mutable selections = shape.Selections
             let mutable depth = shape.Depth
+            let mutable reachesCycle = false
             for spread in shape.Spreads do
                 let struct (target, level) = spread
                 if isInlined target then
-                    let struct (targetSelections, targetDepth) = inlined[target]
+                    let struct (targetSelections, targetDepth, targetReachesCycle) = inlined[target]
                     selections <- addSaturated selectionCap selections targetSelections
                     depth <- max depth (level + targetDepth)
-            struct (selections, depth)
+                    reachesCycle <- reachesCycle || targetReachesCycle
+                else
+                    reachesCycle <- reachesCycle || cyclic.Contains target
+            struct (selections, depth, reachesCycle)
         let pushMissingTargets (pending : Stack<string>) (shape : SelectionSetShape) =
             let mutable pushed = false
             for spread in shape.Spreads do
@@ -708,13 +757,17 @@ module Ast =
         let mutable selections = 0L
         let mutable depth = 0
         for definition in ast.Definitions do
-            let struct (definitionSelections, definitionDepth) = measure (getSelectionSetShape definition.SelectionSet)
+            let struct (definitionSelections, definitionDepth, reachesCycle) = measure (getSelectionSetShape definition.SelectionSet)
             selections <- addSaturated selectionCap selections definitionSelections
             depth <- max depth definitionDepth
-            // Validation coerces the default value of every variable by recursion, so its nesting counts as well
+            // Validation follows everything that can nest by recursion, not only the selections
+            depth <- max depth (directivesDepth definition.Directives)
             match definition with
             | OperationDefinition operation ->
+                if reachesCycle then
+                    selections <- addSaturated selectionCap selections allFragmentSelections
                 for variable in operation.VariableDefinitions do
+                    depth <- max depth (typeDepth variable.Type)
                     match variable.DefaultValue with
                     | Some defaultValue -> depth <- max depth (valueDepth defaultValue)
                     | None -> ()
@@ -725,6 +778,10 @@ module Ast =
     /// Rejects a document whose validation would inline more selections or nest deeper than allowed,
     /// before any validation context is built for it.
     /// </summary>
+    /// <remarks>
+    /// Validating and planning a document follow it by recursion, so a deeply nested one that fails this check would overflow
+    /// the stack, which terminates the process. The check itself never recurses.
+    /// </remarks>
     let internal checkDocumentLimits (maxRecursiveSelections : int) (maxNestingDepth : int) (ast : Document) =
         let struct (selections, depth) = measureDocument (int64 maxRecursiveSelections + 1L) ast
         if selections > int64 maxRecursiveSelections then
@@ -774,16 +831,28 @@ module Ast =
             Document = ast
         }
 
+    /// Reports, in the order of their first definition, the operation names defined more than once.
     let internal validateOperationNameUniqueness (ctx : ValidationContext) =
-        let names = ctx.Document.Definitions |> Seq.vchoose _.Name
+        // Counted in one pass: counting every name against all definitions is quadratic in the number of operations
+        let counts = Dictionary<string, int> (StringComparer.Ordinal)
+        let names = ResizeArray<string> ()
+        for operation in getOperationDefinitions ctx.Document do
+            match operation.Name with
+            | ValueSome name ->
+                match counts.TryGetValue name with
+                | true, count -> counts[name] <- count + 1
+                | false, _ ->
+                    counts.Add (name, 1)
+                    names.Add name
+            | ValueNone -> ()
         names
-        |> Seq.map (fun name -> name, names |> Seq.filter (fun x -> x = name) |> Seq.length)
-        |> Seq.distinctBy fst
-        |> ValidationResult.collect (fun (name, count) ->
+        |> ValidationResult.collect (fun name ->
+            let count = counts[name]
             if count <= 1 then
                 Success
             else
-                AstError.AsResult $"Operation '%s{name}' has %i{count} definitions. Each operation name must be unique.")
+                AstError.AsResult $"Operation '%s{name}' has %i{count} definitions. Each operation name must be unique."
+        )
 
     let internal validateLoneAnonymousOperation (ctx : ValidationContext) =
         let operations = ctx.OperationDefinitions |> List.map _.Definition
@@ -926,7 +995,8 @@ module Ast =
                             Success
                         else
                             List.pairwise selectionSet
-                            |> ValidationResult.collect (sameResponseShape compared))
+                            |> ValidationResult.collect (sameResponseShape compared)
+                    )
                 else
                     AstError.AsResult (
                         $"Field name or alias '%s{fieldA.AliasOrName}' appears two times, but they do not have the same return types in the scope of the parent type.",
@@ -998,7 +1068,9 @@ module Ast =
                 )
             | _ -> Success
         match selection.FieldType with
-        | ValueSome fieldType -> validateByKind fieldType selection.SelectionSet.Length
+        // The selection set as it is written: the inlined one is empty for a spread of a fragment that does not exist or
+        // forms a cycle, which other rules report
+        | ValueSome fieldType -> validateByKind fieldType selection.Field.SelectionSet.Length
         | ValueNone -> Success
 
     let internal validateLeafFieldSelections (ctx : ValidationContext) = onAllSelections ctx checkLeafFieldSelection
@@ -1268,7 +1340,8 @@ module Ast =
             if cyclic.Contains name && reported.Add name then
                 AstError.AsResult $"Fragment '%s{name}' is making a cyclic reference."
             else
-                Success)
+                Success
+        )
 
     let private checkFragmentSpreadIsPossibleInSelection (path : FieldPath, parentType : IntrospectionType, fragmentType : IntrospectionType) =
         if not (typesAreApplicable (parentType, fragmentType)) then
@@ -1429,7 +1502,8 @@ module Ast =
         |> ValidationResult.collect (fun arg ->
             match selection.InputValues |> Array.vtryFind (fun x -> x.Name = arg.Name) with
             | ValueSome input -> checkIsCoercible schemaInfo selection.Path checkVariable input.Type arg.Name arg.Value
-            | ValueNone -> Success)
+            | ValueNone -> Success
+        )
 
     /// Whether any of the variables has an invalid default. The smaller of the two is walked, as either can be large
     let private usesInvalidDefault (invalidDefaults : Dictionary<string, VariableDefinition>) (uses : VariableUses) =
@@ -1449,8 +1523,7 @@ module Ast =
                 | OperationDefinitionInfo odef -> struct (odef.Definition.VariableDefinitions, odef.SelectionSet)
                 | FragmentDefinitionInfo fdef -> struct ([], fdef.SelectionSet)
             let invalidDefaults = getVariablesWithInvalidDefaults ctx.Schema variables
-            selectionSet
-            |> ValidationResult.collect (fun selection ->
+            let checkField (selection : SelectionInfo) =
                 let checkDefault (argName : string) (varName : string) =
                     match invalidDefaults.TryGetValue varName with
                     | true, variable -> checkVariableDefault ctx.Schema selection.Path argName variable
@@ -1478,7 +1551,11 @@ module Ast =
                         checkDefaults uses
                     else
                         // Checked again along with the defaults, so that the errors keep the order of the values
-                        checkInputValue ctx.Schema checkDefault selection))
+                        checkInputValue ctx.Schema checkDefault selection
+            // The variables, and so the outcome of the check, are those of one definition
+            selectionSet
+            |> ValidationResult.collect (checkOncePerField checkField)
+        )
 
     let rec private getDistinctDirectiveNamesInSelection (path : FieldPath) (selection : Selection) : (FieldPath * Set<string>) list =
         match selection with
@@ -1703,16 +1780,19 @@ module Ast =
         |> ValidationResult.collect (function
             | OperationDefinition def ->
                 def.VariableDefinitions
-                |> List.countBy id
-                |> ValidationResult.collect (fun (var, count) ->
+                // Two variables of one name are duplicates whatever their types and default values are. Counting the whole
+                // definitions would also compare each with every other one of the same hash code, which is easy to forge
+                |> List.countBy _.VariableName
+                |> ValidationResult.collect (fun (variableName, count) ->
                     match def.Name with
                     | _ when count < 2 -> Success
                     | ValueSome operationName ->
                         AstError.AsResult
-                            $"A variable '$%s{var.VariableName}' in operation '%s{operationName}' is declared %i{count} times. Variables must be unique in their operations."
+                            $"A variable '$%s{variableName}' in operation '%s{operationName}' is declared %i{count} times. Variables must be unique in their operations."
                     | ValueNone ->
                         AstError.AsResult
-                            $"A variable '$%s{var.VariableName}' is declared %i{count} times in the operation. Variables must be unique in their operations.")
+                            $"A variable '$%s{variableName}' is declared %i{count} times in the operation. Variables must be unique in their operations."
+                )
             | _ -> Success)
 
     let internal validateVariablesAsInputTypes (ctx : ValidationContext) =
@@ -1808,35 +1888,38 @@ module Ast =
         let spreads = ResizeArray<string> ()
         let pendingValues = Stack<InputValue> ()
         let pendingSelectionSets = Stack<Selection list> ()
+        let addValue (value : InputValue) =
+            match value with
+            | VariableName name -> used.Add name |> ignore
+            // Only lists and objects are left for later, so a list of many numbers takes no memory here
+            | ListValue _
+            | ObjectValue _ -> pendingValues.Push value
+            | _ -> ()
+        let addArguments (arguments : Argument list) =
+            for argument in arguments do
+                addValue argument.Value
         let addDirectives (directives : Directive list) =
             for directive in directives do
-                for argument in directive.Arguments do
-                    pendingValues.Push argument.Value
+                addArguments directive.Arguments
         addDirectives directives
         pendingSelectionSets.Push selectionSet
         while pendingSelectionSets.Count > 0 do
             for selection in pendingSelectionSets.Pop () do
+                addDirectives selection.Directives
                 match selection with
                 | Field field ->
-                    for argument in field.Arguments do
-                        pendingValues.Push argument.Value
-                    addDirectives field.Directives
+                    addArguments field.Arguments
                     pendingSelectionSets.Push field.SelectionSet
-                | InlineFragment fragment ->
-                    addDirectives fragment.Directives
-                    pendingSelectionSets.Push fragment.SelectionSet
-                | FragmentSpread spread ->
-                    addDirectives spread.Directives
-                    spreads.Add spread.Name
+                | InlineFragment fragment -> pendingSelectionSets.Push fragment.SelectionSet
+                | FragmentSpread spread -> spreads.Add spread.Name
             while pendingValues.Count > 0 do
                 match pendingValues.Pop () with
-                | VariableName name -> used.Add name |> ignore
                 | ObjectValue fields ->
                     for KeyValue (_, value) in fields do
-                        pendingValues.Push value
+                        addValue value
                 | ListValue values ->
                     for value in values do
-                        pendingValues.Push value
+                        addValue value
                 | _ -> ()
         struct (used, spreads)
 
@@ -1916,7 +1999,8 @@ module Ast =
                             AstError.AsResult
                                 $"A variable '$%s{varDef.VariableName}' is not used in operation '%s{operationName}'. Every variable must be used."
                         | ValueNone, _ ->
-                            AstError.AsResult $"A variable '$%s{varDef.VariableName}' is not used in operation. Every variable must be used.")
+                            AstError.AsResult $"A variable '$%s{varDef.VariableName}' is not used in operation. Every variable must be used."
+                    )
             | _ -> Success)
 
     let rec private areTypesCompatible (variableTypeRef : IntrospectionTypeRef) (locationTypeRef : IntrospectionTypeRef) =

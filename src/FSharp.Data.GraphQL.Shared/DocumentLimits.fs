@@ -7,7 +7,8 @@ module DocumentLimitsDefaults =
     /// <summary>
     /// The maximum nesting depth of a document once its fragment spreads are inlined.
     /// <para>
-    /// Every selection set of a field, every inline fragment and every fragment spread adds one level.
+    /// Every selection set of a field, every inline fragment, every fragment spread, and every list and object of an
+    /// argument adds one level. The default value and the type of a variable are nested no deeper either.
     /// </para>
     /// </summary>
     [<Literal>]
@@ -16,11 +17,11 @@ module DocumentLimitsDefaults =
     /// <summary>
     /// The maximum number of selections that the validation of a document may inline.
     /// <para>
-    /// Fields, inline fragments, fragment spreads and the directives of each of them are counted after fragment spreads are
-    /// inlined, over all the operations and fragment definitions of the document.
+    /// Fields, inline fragments, fragment spreads, the directives of each of them and the arguments of those directives are
+    /// counted after fragment spreads are inlined, over all the operations and fragment definitions of the document.
     /// </para>
     /// <para>
-    /// Validation and planning take time in proportion to this number, so a higher limit lets a small document
+    /// The work of validating and planning a document grows with this number, so a higher limit lets a small document
     /// keep a server busy for longer.
     /// </para>
     /// </summary>
