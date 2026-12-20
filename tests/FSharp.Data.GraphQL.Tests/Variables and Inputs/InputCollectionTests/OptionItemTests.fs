@@ -357,3 +357,47 @@ let ``Single literal must be normalized into the nullable items of its collectio
     | Ok (:? IEnumerable as collection) -> equals "List`1: Some(3)" (describe collection)
     | Ok value -> fail $"Expected a collection but got '%A{value}'"
     | Error errors -> fail $"Expected a collection but got\n%A{errors}"
+
+/// Its values are options themselves, such as a number that may be unknown, so the option of its nullable definition holds an
+/// option. Its values are written as texts, as the literal of a custom scalar is a text
+let private maybeNumberType : ScalarDefinition<option<int>> =
+    let coerceInput (value : InputParameterValue) : Result<option<int>, IGQLError list> =
+        match value with
+        | InlineConstant (Ast.StringValue text) -> Ok (Some (int text))
+        | InputParameterValue.Variable element -> Ok (Some (int (element.GetString ())))
+        | _ -> Error []
+    Define.Scalar ("MaybeNumber", coerceInput, tryUnbox<option<int>>)
+
+let private maybeNumberSchema =
+    lazy
+        createSchema [
+            Define.Field (
+                "numbers",
+                StringType,
+                "",
+                [
+                    Define.Input (
+                        "values",
+                        (ListOf (Nullable maybeNumberType) : ListOfDef<option<option<int>>, list<option<option<int>>>>)
+                    )
+                ],
+                fun ctx _ ->
+                    ctx.Arg<list<option<option<int>>>> "values"
+                    |> Seq.map (
+                        function
+                        | Some (Some number) -> $"Some(Some(%i{number}))"
+                        | Some None -> "Some(None)"
+                        | None -> "None"
+                    )
+                    |> String.concat ", "
+            )
+        ]
+
+[<Fact>]
+let ``Nullable items of a scalar that is an option itself must be wrapped into the options of their definition`` () =
+    let expected = NameValueLookup.ofList [ "numbers", upcast "Some(Some(3)), None, Some(Some(2))" ]
+
+    executeOn maybeNumberSchema.Value """{ numbers(values: ["3", null, "2"]) }""" "{}"
+    |> ensureData expected
+    executeOn maybeNumberSchema.Value "query Numbers($values: [MaybeNumber]!) { numbers(values: $values) }" """{ "values": ["3", null, "2"] }"""
+    |> ensureData expected

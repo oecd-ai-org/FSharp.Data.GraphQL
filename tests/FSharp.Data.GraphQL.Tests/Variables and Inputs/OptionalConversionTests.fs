@@ -50,11 +50,24 @@ let ``The value of a value option is taken out or put into an option`` () =
     |]
 
 [<Fact>]
+let ``An option that a scalar gives is put into the option that holds it and taken out of it`` () =
+    ensureConversions [|
+        // The type of a scalar may be an option, so the option of its nullable definition is the option of an option
+        struct (box (Some 3), typeof<option<option<int>>>, box (Some (Some 3)))
+        struct (box (ValueSome 3), typeof<voption<voption<int>>>, box (ValueSome (ValueSome 3)))
+        // The option is taken out of the one that holds it when the definition is not nullable
+        struct (box (Some (Some 3)), typeof<option<int>>, box (Some 3))
+        struct (box (ValueSome (ValueSome 3)), typeof<voption<int>>, box (ValueSome 3))
+    |]
+
+[<Fact>]
 let ``Null becomes the value that the output type has for nothing`` () =
     ensureConversions [|
         struct (null, typeof<string>, null)
         struct (null, typeof<option<int>>, null)
+        struct (null, typeof<option<option<int>>>, null)
         struct (null, typeof<voption<int>>, box noNumber)
+        struct (null, typeof<voption<voption<int>>>, box (ValueNone : voption<voption<int>>))
         struct (null, typeof<int>, box 0)
     |]
 
@@ -67,6 +80,9 @@ let ``A value that differs from the output type in more than the option stays as
         struct (box (Some 3), typeof<option<string>>, box (Some 3))
         struct (box (Some 3), typeof<voption<string>>, box (Some 3))
         struct (box (ValueSome 3), typeof<option<string>>, box (ValueSome 3))
+        // The options hold nothing of each other, as an option of a text does not hold an option of a number
+        struct (box (Some 3), typeof<option<option<string>>>, box (Some 3))
+        struct (box (ValueSome 3), typeof<voption<voption<string>>>, box (ValueSome 3))
     |]
 
 [<Fact>]

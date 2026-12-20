@@ -101,15 +101,19 @@ let private (|ValueOptionOf|_|) (t : Type) =
 /// Chooses the function that converts the values of one type into the other, as <see cref="normalizeOptional"/> describes.
 /// </summary>
 let private createConversion (inputType : Type) (outputType : Type) : objnull -> objnull =
+    // The type of a scalar may be an option itself, and the option of a nullable definition around it is then option<option<int>>.
+    // It is not an option of the same kind as option<int>, since it holds that one: the value is put into it, or taken out of it
+    let holdsOther (inputItemType : Type) (outputItemType : Type) =
+        Type.(=) (outputItemType, inputType) || Type.(=) (inputItemType, outputType)
     match inputType, outputType with
-    // Options of the same kind: there is nothing to add or to take off
-    | OptionOf _, OptionOf _
-    | ValueOptionOf _, ValueOptionOf _ -> id
-    // 'T -> option<'T>: 3 -> Some 3
+    // Options of the same kind, which hold nothing of each other: there is nothing to add or to take off
+    | OptionOf inputItemType, OptionOf outputItemType
+    | ValueOptionOf inputItemType, ValueOptionOf outputItemType when not (holdsOther inputItemType outputItemType) -> id
+    // 'T -> option<'T>: 3 -> Some 3, and Some 3 -> Some (Some 3) for an option that the scalar gives
     | _, OptionOf itemType when itemType.IsAssignableFrom inputType -> (createOptionalConversions itemType).ToOption
     // 'T -> voption<'T>: 3 -> ValueSome 3
     | _, ValueOptionOf itemType when itemType.IsAssignableFrom inputType -> (createOptionalConversions itemType).ToValueOption
-    // option<'T> -> 'T: Some 3 -> 3
+    // option<'T> -> 'T: Some 3 -> 3, and Some (Some 3) -> Some 3 for an option that the scalar gives
     | OptionOf itemType, _ when outputType.IsAssignableFrom itemType -> (createOptionalConversions itemType).OfOption
     // voption<'T> -> 'T: ValueSome 3 -> 3, ValueNone -> null. ValueNone is a structure, so it is not null when boxed
     | ValueOptionOf itemType, _ when outputType.IsAssignableFrom itemType -> (createOptionalConversions itemType).OfValueOption
