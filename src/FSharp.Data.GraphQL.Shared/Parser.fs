@@ -125,14 +125,9 @@ module internal Internal =
     let integerPart =
         let negativeSign = pchar '-'
         let nonZeroDigit = anyOf [| '1'; '2'; '3'; '4'; '5'; '6'; '7'; '8'; '9' |]
-        let zero = pchar '0'
-        let zeroInteger = opt negativeSign >>. zero >>% "0"
-        let nonZeroInteger =
-            opt negativeSign .>>. (many1Chars2 nonZeroDigit digit)
-            |>> function
-                | (Some _, v) -> "-" + v
-                | (None, v) -> v
-        (attempt zeroInteger) <|> nonZeroInteger
+        let unsignedInteger = pstring "0" <|> many1Chars2 nonZeroDigit digit
+        // The sign of zero is kept as well: zero is also the integer part of a float such as -0.5
+        pipe2 (opt negativeSign) unsignedInteger (fun sign digits -> if sign.IsSome then "-" + digits else digits)
 
 
     // 2.9.1 IntValue
@@ -147,9 +142,9 @@ module internal Internal =
 
 
     // 2.9.2 FloatValue
+    //    IntegerPart FractionalPart ExponentPart
     //    IntegerPart FractionalPart
     //    IntegerPart ExponentPart
-    //    IntegerPart FractionalPart ExponentPart
     let floatValue =
         let exponentPart =
             let sign = pchar '+' <|> pchar '-'
@@ -166,12 +161,10 @@ module internal Internal =
             pchar '.' .>>. (many1 digit)
             |>> (fun (dot, digits) -> charsToString (dot :: digits))
 
-        choice [
-            integerPart .>>. (exponentPart <|> fractionPart)
-            |>> fun (p1, p2) -> p1 + p2
-            pipe3 integerPart fractionPart exponentPart (fun integer fraction exponent -> integer + fraction + exponent)
-        ]
-        |>> float
+        let fractionAndExponent =
+            pipe2 fractionPart (opt exponentPart) (fun fraction exponent -> fraction + Option.defaultValue "" exponent)
+
+        pipe2 integerPart (fractionAndExponent <|> exponentPart) (+) |>> float
 
     // 2.9.5 Null Value
     let nullValue = stoken "null" >>% NullValue
@@ -248,7 +241,8 @@ module internal Internal =
         pipe2 (listType <|> namedType) (opt (pchar '!')) (fun inputType nonNull ->
             match nonNull with
             | Some _ -> NonNullType inputType
-            | None -> inputType)
+            | None -> inputType
+        )
 
 
     // 2.4 Selection Sets
