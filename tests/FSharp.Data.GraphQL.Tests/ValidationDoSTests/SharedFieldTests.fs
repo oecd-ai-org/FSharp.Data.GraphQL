@@ -15,15 +15,14 @@ open FSharp.Data.GraphQL.Validation.Ast
 let private errorsWithPaths (result : ValidationResult<GQLProblemDetails>) =
     match result with
     | ValidationError errors ->
-        errors
-        |> List.map (fun error ->
-            let path =
-                match error.Path with
-                | Include path -> List.map string path
-                | Skip -> []
-            struct (error.Message, path)
-        )
-        |> Array.ofList
+        [|
+            for error in errors ->
+                let path =
+                    match error.Path with
+                    | Include path -> [| for step in path -> string step |]
+                    | Skip -> [||]
+                struct (error.Message, path)
+        |]
     | Success ->
         fail "Expected validation errors, but the document is valid."
         [||]
@@ -34,10 +33,10 @@ let ``Validation reports a failing field for every selection of it`` () =
     validate "{ ...F ...F ...F } fragment F on Query { zz }"
     |> errorsWithPaths
     |> equals [|
-        struct ("Field 'zz' is not defined in schema type 'Query'.", [ "F"; "zz" ])
-        struct ("Field 'zz' is not defined in schema type 'Query'.", [ "zz" ])
-        struct ("Field 'zz' is not defined in schema type 'Query'.", [ "zz" ])
-        struct ("Field 'zz' is not defined in schema type 'Query'.", [ "zz" ])
+        struct ("Field 'zz' is not defined in schema type 'Query'.", [| "F"; "zz" |])
+        struct ("Field 'zz' is not defined in schema type 'Query'.", [| "zz" |])
+        struct ("Field 'zz' is not defined in schema type 'Query'.", [| "zz" |])
+        struct ("Field 'zz' is not defined in schema type 'Query'.", [| "zz" |])
     |]
 
 [<Fact>]
@@ -46,10 +45,10 @@ let ``Validation reports a failing field of a fragment under the path of every s
     validate "query A { me { ...F } friend: me { ...F } } query B { me { ...F } } fragment F on User { zz }"
     |> errorsWithPaths
     |> equals [|
-        struct ("Field 'zz' is not defined in schema type 'User'.", [ "F"; "zz" ])
-        struct ("Field 'zz' is not defined in schema type 'User'.", [ "A"; "me"; "zz" ])
-        struct ("Field 'zz' is not defined in schema type 'User'.", [ "A"; "friend"; "zz" ])
-        struct ("Field 'zz' is not defined in schema type 'User'.", [ "B"; "me"; "zz" ])
+        struct ("Field 'zz' is not defined in schema type 'User'.", [| "F"; "zz" |])
+        struct ("Field 'zz' is not defined in schema type 'User'.", [| "A"; "me"; "zz" |])
+        struct ("Field 'zz' is not defined in schema type 'User'.", [| "A"; "friend"; "zz" |])
+        struct ("Field 'zz' is not defined in schema type 'User'.", [| "B"; "me"; "zz" |])
     |]
 
 [<Fact>]
@@ -64,7 +63,7 @@ let ``Validation checks a field that a document built in code reuses on another 
         | _ -> failwith "Unexpected document"
     validateDocument introspectionSchema document
     |> errorMessages
-    |> equals [ "Field 'id' is not defined in schema type 'Query'." ]
+    |> equals [| "Field 'id' is not defined in schema type 'Query'." |]
 
 [<Fact>]
 let ``Validation checks a failing field once however many spreads select it`` () =
@@ -83,9 +82,9 @@ let ``Validation checks a failing field once however many spreads select it`` ()
     let unknownArgument = "Field 'list' of type 'Query' does not have an input named 'unknown' in its definition."
     errors
     |> equals [|
-        struct (unknownArgument, [ "F"; "list" ])
-        yield! Array.replicate (DocumentLimitsDefaults.MaxValidationErrors - 1) (struct (unknownArgument, [ "list" ]))
-        struct ("Too many validation errors, error limit reached. Validation aborted.", [])
+        struct (unknownArgument, [| "F"; "list" |])
+        yield! Array.replicate (DocumentLimitsDefaults.MaxValidationErrors - 1) (struct (unknownArgument, [| "list" |]))
+        struct ("Too many validation errors, error limit reached. Validation aborted.", [||])
     |]
     Assert.InRange (allocated, 0L, allocationBudget)
 
@@ -93,11 +92,13 @@ let ``Validation checks a failing field once however many spreads select it`` ()
 let ``Field merging compares the same pair of fields once however many spreads lead to it`` () =
     // Each level selects one field twice and spreads the next fragment twice in it, so the paths to the leaf double
     // with every level while the document stays under the selection limit
-    let document = StringBuilder "{ ...F0 ...F0 }"
-    for i in 0 .. 9 do
+    let depth = 10
+    // A fragment takes about 60 characters
+    let document = StringBuilder ("{ ...F0 ...F0 }", (depth + 1) * 60)
+    for i in 0 .. depth - 1 do
         document.Append $" fragment F%i{i} on Query {{ field {{ ...F%i{i + 1} ...F%i{i + 1} }} }}"
         |> ignore
-    document.Append " fragment F10 on Query { a }" |> ignore
+    document.Append $" fragment F%i{depth} on Query {{ a }}" |> ignore
     let document = Parser.parse (document.ToString ())
     let struct (result, allocated) =
         runIsolated (fun () -> allocatedBy (fun () -> validateDocument introspectionSchema document))
@@ -113,26 +114,26 @@ let ``Field merging reports a conflicting pair of fields for every selection set
     |> equals [|
         struct (
             "Field name or alias 'z' is referring to fields 'a' and 'b', but they are different fields in the scope of the parent type.",
-            [ "F"; "x"; "z" ]
+            [| "F"; "x"; "z" |]
         )
         struct (
             "Field name or alias 'w' is referring to fields 'a' and 'b', but they are different fields in the scope of the parent type.",
-            [ "F"; "w" ]
+            [| "F"; "w" |]
         )
         struct (
             "Field name or alias 'z' is referring to fields 'a' and 'b', but they are different fields in the scope of the parent type.",
-            [ "A"; "x"; "z" ]
+            [| "A"; "x"; "z" |]
         )
         struct (
             "Field name or alias 'w' is referring to fields 'a' and 'b', but they are different fields in the scope of the parent type.",
-            [ "A"; "w" ]
+            [| "A"; "w" |]
         )
         struct (
             "Field name or alias 'z' is referring to fields 'a' and 'b', but they are different fields in the scope of the parent type.",
-            [ "B"; "x"; "z" ]
+            [| "B"; "x"; "z" |]
         )
         struct (
             "Field name or alias 'w' is referring to fields 'a' and 'b', but they are different fields in the scope of the parent type.",
-            [ "B"; "w" ]
+            [| "B"; "w" |]
         )
     |]
