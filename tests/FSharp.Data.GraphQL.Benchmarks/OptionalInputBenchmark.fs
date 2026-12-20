@@ -6,6 +6,7 @@ module FSharp.Data.GraphQL.OptionalInputBenchmark
 open System
 open System.Collections.Immutable
 open System.Text.Json
+open System.Text.Json.Serialization
 open BenchmarkDotNet.Attributes
 
 open FSharp.Data.GraphQL.ExecutionBenchmark
@@ -51,6 +52,15 @@ type Address = {
     Flat : int voption
 }
 
+/// The fields of an address to change
+type AddressPatch = {
+    Country : Skippable<string>
+    City : Skippable<string option>
+    Street : Skippable<string voption>
+    House : Skippable<int>
+    Flat : Skippable<int voption>
+}
+
 /// The requests whose arguments have optional values
 module private OptionalInputs =
 
@@ -63,6 +73,18 @@ module private OptionalInputs =
                 Define.Input ("street", StructNullable StringType)
                 Define.Input ("house", Nullable IntType)
                 Define.Input ("flat", StructNullable IntType)
+            ]
+        )
+
+    let private addressPatchType =
+        Define.InputObject<AddressPatch>(
+            "AddressPatch",
+            [
+                Define.SkippableInput ("country", StringType)
+                Define.SkippableInput ("city", Nullable StringType)
+                Define.SkippableInput ("street", Nullable StringType)
+                Define.SkippableInput ("house", IntType)
+                Define.SkippableInput ("flat", Nullable IntType)
             ]
         )
 
@@ -81,8 +103,15 @@ module private OptionalInputs =
                     "addresses",
                     IntType,
                     "The number of the values",
-                    [ Define.Input ("values", (ListOf addressType : ListOfDef<Address, Address[]>)) ],
+                    [ Define.Input ("values", (ListOf addressType : InputDef<Address[]>)) ],
                     fun ctx () -> ctx.Arg<Address[]>("values").Length
+                )
+                Define.Field (
+                    "patches",
+                    IntType,
+                    "The number of the values",
+                    [ Define.Input ("values", (ListOf addressPatchType : InputDef<AddressPatch[]>)) ],
+                    fun ctx () -> ctx.Arg<AddressPatch[]>("values").Length
                 )
             ]
         )
@@ -104,11 +133,12 @@ module private OptionalInputs =
 type private OptionalInputRequest (query : string, variablesJson : string) =
 
     let plan = OptionalInputs.executor.CreateExecutionPlanOrFail (parse query)
-    let variables = ImmutableDictionary.CreateRange (JsonDocument.Parse(variablesJson).RootElement.Deserialize<ImmutableDictionary<string, JsonElement>> ())
+    let variables = JsonSerializer.Deserialize<ImmutableDictionary<string, JsonElement>> variablesJson
+    let getInputContext () : IInputExecutionContext = MockInputExecutionContext ()
 
     member _.Execute () =
         let result =
-            OptionalInputs.executor.AsyncExecute (plan, (fun () -> MockInputExecutionContext ()), variables = variables)
+            OptionalInputs.executor.AsyncExecute (plan, getInputContext, variables = variables)
             |> Async.RunSynchronously
         match result.Content with
         | Direct (ValueSome data, []) -> data
@@ -128,6 +158,12 @@ type OptionalInputBenchmark () =
             "query ($values: [Address!]!) { addresses(values: $values) }",
             $"""{{ "values": %s{OptionalInputs.addressesJson} }}"""
         )
+    let literalPatches = OptionalInputRequest ($"{{ patches(values: %s{OptionalInputs.addressesLiteral}) }}", "{}")
+    let variablePatches =
+        OptionalInputRequest (
+            "query ($values: [AddressPatch!]!) { patches(values: $values) }",
+            $"""{{ "values": %s{OptionalInputs.addressesJson} }}"""
+        )
 
     [<Benchmark>]
     member _.Benchmark1000LiteralNumbers () = literalNumbers.Execute ()
@@ -140,3 +176,9 @@ type OptionalInputBenchmark () =
 
     [<Benchmark>]
     member _.Benchmark100VariableObjects () = variableAddresses.Execute ()
+
+    [<Benchmark>]
+    member _.Benchmark100LiteralSkippableObjects () = literalPatches.Execute ()
+
+    [<Benchmark>]
+    member _.Benchmark100VariableSkippableObjects () = variablePatches.Execute ()

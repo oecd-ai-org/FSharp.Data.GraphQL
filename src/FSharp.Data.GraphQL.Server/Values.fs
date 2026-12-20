@@ -19,13 +19,19 @@ open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Types.Patterns
 open FSharp.Data.GraphQL.Validation
 
-/// The value that a type has for nothing: the default of a value type, which is `ValueNone` for a value option, and null for
-/// a reference type, which is `None` for an option.
-let private wrapOptionalNone (outputType : Type) (inputType : Type) =
-    if inputType.Name <> outputType.Name && outputType.IsValueType then
-        Activator.CreateInstance outputType
-    else
+/// The defaults of the structures that stood for nothing so far, by the type. Each is boxed once, as a list may have a null for
+/// every item, and a boxed structure can be shared because it is copied out of the box.
+let private structureDefaults = ConcurrentDictionary<Type, objnull> ()
+
+/// The value that a type has for nothing: null for a reference type, which is `None` for an option, and the default of a
+/// structure, which is `ValueNone` for a value option and `Skip` for a skippable value.
+let private getNothing (t : Type) : objnull =
+    if not t.IsValueType then
         null
+    else
+        match structureDefaults.TryGetValue t with
+        | true, value -> value
+        | false, _ -> structureDefaults.GetOrAdd (t, Activator.CreateInstance t)
 
 /// <summary>
 /// The conversions between the values of a type and the options of them, for a type that is known at run time only.
@@ -136,7 +142,7 @@ let private conversions = ConcurrentDictionary<struct (Type * Type), objnull -> 
 let normalizeOptional (outputType : Type) value =
     match value with
     // Nothing for any output type. None is here as well, since it is null at run time, so an option below is always Some
-    | null -> wrapOptionalNone outputType typeof<obj>
+    | null -> getNothing outputType
     | value ->
         let inputType = value.GetType ()
         // Comparing the types is much cheaper than looking for the conversion, and most values need none
@@ -147,6 +153,27 @@ let normalizeOptional (outputType : Type) value =
             match conversions.TryGetValue types with
             | true, convert -> convert value
             | false, _ -> conversions.GetOrAdd (types, createConversion inputType outputType) value
+
+/// <summary>
+/// Creates the function that puts the value of a skippable field into the <see cref="T:System.Text.Json.Serialization.Skippable`1"/>
+/// that the constructor parameter has for it. The members of the type are looked up here, once for the parameter, and not for
+/// every value of the field.
+/// </summary>
+let private createSkippableWrapper (parameterType : Type) : objnull -> objnull =
+    let ``include``, skip = ReflectionHelper.ofSkippable parameterType
+    let valueType = parameterType.GenericTypeArguments[0]
+    if ReflectionHelper.isTypeOptional valueType then
+        fun value -> ``include`` (normalizeOptional valueType value)
+    else
+        // A parameter that is not optional has no value for a null, so the field is skipped then. It is skipped for the default of
+        // a structure as well, since a structure such as a validated string has it when there is no value. This does not tell
+        // the default from an explicit 0 or false
+        let defaultValue = getNothing valueType
+        fun value ->
+            if value = null || value = defaultValue then
+                skip
+            else
+                ``include`` (normalizeOptional valueType value)
 
 /// Creates the function that builds a collection of the type of a GraphQL list from its coerced items. A list of a type
 /// that no collection can be built for is rejected when the schema is created, instead of failing every request that has it.
@@ -418,6 +445,8 @@ let rec internal compileByType
                 ctor.GetParameters ()
                 |> Array.fold
                     (fun (allParameters : _ ResizeArray) param ->
+                        // What the constructor gets when the object has no value for the parameter
+                        let nothing = getNothing param.ParameterType
                         match
                             objDef.Fields
                             // TODO: Improve parameter name matching logic
@@ -444,7 +473,12 @@ let rec internal compileByType
                                     else
                                         inputDef.Type, param.ParameterType
                                 if ReflectionHelper.isAssignableWithUnwrap (tryGetCollectionItemType inputDef) inputType paramType then
-                                    allParameters.Add (struct (ValueSome field, param, createCollectionConverter inputDef paramType))
+                                    let wrap =
+                                        if field.IsSkippable then
+                                            createSkippableWrapper param.ParameterType
+                                        else
+                                            normalizeOptional param.ParameterType
+                                    allParameters.Add (struct (ValueSome field, nothing, createCollectionConverter inputDef paramType, wrap))
                                 else
                                     let expectedType = inputDef.Type.ToString ()
                                     let actualType = paramType.ToString ()
@@ -455,7 +489,7 @@ let rec internal compileByType
                                 ReflectionHelper.isParameterSkippable param
                                 || ReflectionHelper.isParameterOptional param
                             then
-                                allParameters.Add <| struct (ValueNone, param, id)
+                                allParameters.Add <| struct (ValueNone, nothing, id, id)
                             else
                                 missingParameters.Add param.Name |> ignore
                         allParameters)
@@ -521,26 +555,11 @@ let rec internal compileByType
             | result -> result
 
         /// Creates the argument for the constructor parameter from the coerced value of its field, which is of the type of the field
-        let createArgument (field : InputFieldDef) (param : ParameterInfo) convertCollection (value : Result<obj, IGQLError list>) =
+        let createArgument (field : InputFieldDef) convertCollection wrap (value : Result<obj, IGQLError list>) =
             value
             // The collection type of the parameter may refuse the items of the list that the field has built
             |> Result.bind (collectItems convertCollection)
-            |> Result.map (fun value ->
-                if field.IsSkippable then
-                    let innerType = param.ParameterType.GenericTypeArguments[0]
-                    if
-                        not (ReflectionHelper.isTypeOptional innerType)
-                        && (value = null
-                            || (innerType.IsValueType
-                                && value = Activator.CreateInstance innerType))
-                    then
-                        Activator.CreateInstance param.ParameterType
-                    else
-                        let ``include``, _ = ReflectionHelper.ofSkippable param.ParameterType
-                        normalizeOptional innerType value |> ``include``
-                else
-                    normalizeOptional param.ParameterType value
-            )
+            |> Result.map wrap
             |> attachFieldErrorExtensions field
 
         let mapInputObjectError (err : IGQLError) : IGQLError = {
@@ -559,19 +578,19 @@ let rec internal compileByType
             | ObjectValue props -> result {
                 let argResults =
                     parametersMap
-                    |> Seq.map (fun struct (field, param, convertCollection) ->
+                    |> Seq.map (fun struct (field, nothing, convertCollection, wrap) ->
                         match field with
                         | ValueSome field ->
                             match Map.vtryFind field.Name props with
-                            | ValueNone when field.IsSkippable -> Ok (Activator.CreateInstance param.ParameterType)
+                            | ValueNone when field.IsSkippable -> Ok nothing
                             | ValueNone ->
                                 match field.DefaultValue with
-                                | ValueSome defaultValue -> createArgument field param convertCollection (Ok defaultValue)
-                                | ValueNone -> Ok (wrapOptionalNone param.ParameterType field.TypeDef.Type)
+                                | ValueSome defaultValue -> createArgument field convertCollection wrap (Ok defaultValue)
+                                | ValueNone -> Ok nothing
                             | ValueSome prop ->
                                 let value = coerceFieldLiteral getInputContext field prop variables
-                                createArgument field param convertCollection value
-                        | ValueNone -> Ok (wrapOptionalNone param.ParameterType typeof<obj>)
+                                createArgument field convertCollection wrap value
+                        | ValueNone -> Ok nothing
                     )
 
                 let! args = argResults |> splitSeqErrorsList
@@ -590,14 +609,13 @@ let rec internal compileByType
 
                         let argResults =
                             parametersMap
-                            |> Seq.map (fun struct (field, param, convertCollection) ->
+                            |> Seq.map (fun struct (field, nothing, convertCollection, wrap) ->
                                 match field with
-                                | ValueSome field when field.IsSkippable && not (objectFields.ContainsKey field.Name) ->
-                                    Ok (Activator.CreateInstance param.ParameterType)
+                                | ValueSome field when field.IsSkippable && not (objectFields.ContainsKey field.Name) -> Ok nothing
                                 | ValueSome field ->
                                     let value = field.ExecuteInput getInputContext (VariableName field.Name) objectFields
-                                    createArgument field param convertCollection value
-                                | ValueNone -> Ok (wrapOptionalNone param.ParameterType typeof<obj>)
+                                    createArgument field convertCollection wrap value
+                                | ValueNone -> Ok nothing
                             )
 
                         let! args = argResults |> splitSeqErrorsList

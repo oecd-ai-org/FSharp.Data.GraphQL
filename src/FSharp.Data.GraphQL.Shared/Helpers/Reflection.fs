@@ -58,39 +58,6 @@ module internal ReflectionHelper =
         (some, none, value)
 
     let private valueOptionGenericTypeInfo = typedefof<_ voption>.GetTypeInfo()
-    /// <summary>
-    /// Returns pair of function constructors for `some(value)` and `none`
-    /// used to create option of type <paramref name="t"/> given at runtime.
-    /// </summary>
-    /// <param name="t">Type used for result option constructors as type param</param>
-    let valueOptionOfType t =
-        let optionType = valueOptionGenericTypeInfo.MakeGenericType([|t|]).GetTypeInfo()
-        let none =
-            let x = optionType.GetDeclaredProperty "None"
-            x.GetValue(null)
-        let some =
-            let createSome = optionType.GetDeclaredMethod "Some"
-            fun value ->
-                if not (isNull value)
-                then
-                    let valueType = value.GetType().GetTypeInfo()
-                    if valueType = optionType
-                    then value
-                    elif t.GetTypeInfo().IsAssignableFrom(valueType)
-                    then createSome.Invoke(null, [| value |])
-                    else null
-                else none
-        let value =
-            let x = optionType.GetDeclaredProperty "Value"
-            fun input ->
-                if not (isNull input)
-                then
-                    let valueType = input.GetType().GetTypeInfo()
-                    if valueType = optionType
-                    then x.GetValue(input)
-                    else input
-                else input
-        (some, none, value)
 
     /// <summary>
     /// Returns pair of function constructors for `include(value)` and `skip`
@@ -115,27 +82,6 @@ module internal ReflectionHelper =
         (``include``, skip)
 
     let skippableGenericTypeInfo = typedefof<_ Skippable>.GetTypeInfo()
-    /// <summary>
-    /// Returns pair of function constructors for `include(value)` and `skip`
-    /// used to create option of type <paramref name="t"/> given at runtime.
-    /// </summary>
-    /// <param name="t">Type used for result option constructors as type param</param>
-    let skippableOfType t =
-        let skippableType = skippableGenericTypeInfo.MakeGenericType([|t|]).GetTypeInfo()
-        let skip =
-            let x = skippableType.GetDeclaredProperty "Skip"
-            x.GetValue(null)
-        let ``include`` =
-            let createInclude = skippableType.GetDeclaredMethod "NewInclude"
-            fun value ->
-                let valueType =
-                    match value with
-                    | null -> null
-                    | _ -> value.GetType().GetTypeInfo()
-                if valueType = skippableType
-                then value
-                else createInclude.Invoke(null, [| value |])
-        (``include``, skip)
 
     /// <summary>
     /// Whether <paramref name="t"/> is constructed from the generic type definition <paramref name="definition"/>.
