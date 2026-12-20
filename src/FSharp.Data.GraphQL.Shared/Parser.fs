@@ -164,7 +164,14 @@ module internal Internal =
         let fractionAndExponent =
             pipe2 fractionPart (opt exponentPart) (fun fraction exponent -> fraction + Option.defaultValue "" exponent)
 
-        pipe2 integerPart (fractionAndExponent <|> exponentPart) (+) |>> float
+        // Only the text of an integer may be given back to the next parser.
+        // A float out of the range must fail here, otherwise its integer part is parsed and the error hides the reason.
+        attempt (pipe2 integerPart (fractionAndExponent <|> exponentPart) (+))
+        >>= fun text ->
+            // .NET Framework refuses a float out of the range, the later versions of .NET return infinity for it
+            match Double.TryParse (text, NumberStyles.Float, CultureInfo.InvariantCulture) with
+            | true, value when not (Double.IsInfinity value) -> preturn value
+            | _ -> fail $"The float %s{text} is out of the range of 64-bit floating-point numbers."
 
     // 2.9.5 Null Value
     let nullValue = stoken "null" >>% NullValue
@@ -195,7 +202,7 @@ module internal Internal =
     inputValueRef.Value <-
         choice [
             variable |>> VariableName <?> "Variable"
-            (attempt floatValue) |>> FloatValue <?> "Float"
+            floatValue |>> FloatValue <?> "Float"
             integerValue |>> IntValue <?> "Integer"
             stringValue |>> StringValue <?> "String"
             (attempt booleanValue) |>> BooleanValue <?> "Boolean"

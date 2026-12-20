@@ -234,6 +234,28 @@ let ``Integers at the ends of the 64-bit range parse`` () =
     actual
     |> equals [ IntValue Int64.MaxValue; IntValue Int64.MinValue ]
 
+[<Theory>]
+[<InlineData "1e400">]
+[<InlineData "-1e400">]
+[<InlineData "1.5e400">]
+[<InlineData "-1.5E+400">]
+let ``Floats out of the 64-bit range are syntax errors`` (literal : string) =
+    let message = Parser.tryParse $"{{ f(a: %s{literal}) }}" |> wantError
+    Assert.Contains ($"The float %s{literal} is out of the range of 64-bit floating-point numbers.", message, StringComparison.Ordinal)
+
+[<Fact>]
+let ``Floats at the ends of the 64-bit range parse`` () =
+    let document = Parser.parse "{ f(a: 1.7976931348623157e308, b: -1.7976931348623157E+308, c: 1e-400) }"
+    let actual =
+        match document.Definitions with
+        | [ OperationDefinition operation ] ->
+            match operation.SelectionSet with
+            | [ Field field ] -> field.Arguments |> List.map _.Value
+            | _ -> []
+        | _ -> []
+    actual
+    |> equals [ FloatValue Double.MaxValue; FloatValue Double.MinValue; FloatValue 0.0 ]
+
 [<Fact>]
 let ``A line terminator after a backslash in a string starts a new line`` () =
     Parser.tryFindNestingViolation 2 "\"\\\n{{{"

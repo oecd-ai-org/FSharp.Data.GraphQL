@@ -350,5 +350,5 @@
 * Added `AstError.Create`, which creates a validation error
 * **Breaking Change** `Parser.parse` and `Parser.tryParse` now reject a document whose braces, brackets and parentheses, outside of strings and comments, are nested deeper than `DocumentLimitsDefaults.MaxNestingDepth` (128), with a syntax error giving the line and column of the first one too deep. Deeper documents used to overflow the stack, which terminated the process
 * Fixed parsing time growing exponentially with the nesting of list types in variable definitions: a 100-deep `[[…Int…]]` never finished parsing
-* Fixed `Parser.tryParse` throwing `OverflowException`, and so an HTTP server answering with an unhandled exception, for an integer out of the range of 64-bit integers; it is now a syntax error
+* Fixed `Parser.tryParse` throwing `OverflowException`, and so an HTTP server answering with an unhandled exception, for an integer out of the range of 64-bit integers; it is now a syntax error. So is a float out of the range of 64-bit floating-point numbers, such as `1e400`, which was read as infinity
 * Fixed parsing a float between -1 and 0 as a positive one, such as `-0.5` as `0.5`, and rejecting a float with both a fraction and an exponent, such as `1.5e7`
