@@ -101,3 +101,45 @@ let ``Unused variable rule counts the variables of the directives of the operati
     actual
     |> errorMessages
     |> equals [| "A variable '$unused' is not used in operation 'Q'. Every variable must be used." |]
+
+
+[<Fact>]
+let ``Defined variable rule reports the variables that the directives of the operation use without defining them`` () =
+    // Another rule reports that the schema does not define the directive: this one tells which variables are defined
+    let actual =
+        getContext """query Q($direct: Boolean) @dir(if: $direct, value: $undefined) { a }"""
+        |> validateVariablesUsesDefined
+    actual
+    |> errorMessages
+    |> equals [|
+        "A variable '$undefined' is referenced in an argument 'value' of directive 'dir' on operation 'Q', but that variable is not defined in the operation."
+    |]
+
+[<Fact>]
+let ``Defined variable rule reports the variables that the directives of an anonymous operation use without defining them`` () =
+    let actual =
+        getContext """query @dir(value: $undefined) { a }"""
+        |> validateVariablesUsesDefined
+    actual
+    |> errorMessages
+    |> equals [|
+        "A variable '$undefined' is referenced in an argument 'value' of directive 'dir' on the operation, but that variable is not defined in the operation."
+    |]
+
+[<Fact>]
+let ``Defined variable rule reports the variables of the directives of the operation before those of its selection set`` () =
+    let actual =
+        getContext """query Q @dir(value: $first) { a(arg: $second) }"""
+        |> validateVariablesUsesDefined
+    actual
+    |> errorMessages
+    |> equals [|
+        "A variable '$first' is referenced in an argument 'value' of directive 'dir' on operation 'Q', but that variable is not defined in the operation."
+        "A variable '$second' is referenced in argument 'arg' of field with alias or name 'a', but that variable is not defined in the operation."
+    |]
+
+[<Fact>]
+let ``Defined variable rule and unused variable rule agree on a variable that only a directive of the operation uses`` () =
+    let context = getContext """query Q($value: Int) @dir(value: $value) { a }"""
+    context |> validateVariablesUsesDefined |> equals Success
+    context |> validateAllVariablesUsed |> equals Success

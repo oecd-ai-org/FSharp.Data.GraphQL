@@ -1977,6 +1977,27 @@ module Ast =
                 |> ValidationResult.collect (checkVariablesDefinedInDirective variableDefinitions path))
         | _ -> Success // Spreads can't have variable definitions
 
+    /// Checks the variables that a directive of the operation itself uses, such as @tag(value: $v) in query Q($v: Int) @tag(value: $v)
+    let private checkVariablesDefinedInOperationDirective
+        (variableDefinitions : Set<string>)
+        (operationName : string voption)
+        (path : FieldPath)
+        (directive : Directive)
+        =
+        directive.Arguments
+        |> ValidationResult.collect (fun arg ->
+            match arg.Value with
+            | VariableName varName when not (variableDefinitions |> Set.contains varName) ->
+                let operation =
+                    match operationName with
+                    | ValueSome name -> $"operation '%s{name}'"
+                    | ValueNone -> "the operation"
+                AstError.AsResult (
+                    $"A variable '$%s{varName}' is referenced in an argument '%s{arg.Name}' of directive '%s{directive.Name}' on %s{operation}, but that variable is not defined in the operation.",
+                    path
+                )
+            | _ -> Success)
+
     let internal validateVariablesUsesDefined (ctx : ValidationContext) =
         let fragmentDefinitions = getFragmentDefinitions ctx.Document
         ctx.Document.Definitions
@@ -1987,8 +2008,11 @@ module Ast =
                     def.VariableDefinitions
                     |> Seq.map _.VariableName
                     |> Set.ofSeq
-                def.SelectionSet
-                |> ValidationResult.collect (checkVariablesDefinedInSelection fragmentDefinitions varNames path)
+                // The directives of the operation come before its selection set in the document
+                (def.Directives
+                 |> ValidationResult.collect (checkVariablesDefinedInOperationDirective varNames def.Name path))
+                @@ (def.SelectionSet
+                    |> ValidationResult.collect (checkVariablesDefinedInSelection fragmentDefinitions varNames path))
             | _ -> Success)
 
     /// <summary>

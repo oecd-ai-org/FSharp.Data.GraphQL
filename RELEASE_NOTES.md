@@ -353,3 +353,4 @@
 * Fixed validation time growing quadratically with the number of operations
 * Fixed the operation name uniqueness rule counting a fragment with the same name as an operation
 * Fixed the variable uniqueness rule accepting several variables of one name with different types or default values, such as `query($a: Int, $a: String)`
+* **Breaking Change** Validation now reports a variable that a directive of an operation uses but the operation does not define, such as `$undefined` in `query Q @tag(value: $undefined) { field }`, which it accepted before
