@@ -293,6 +293,8 @@ module Ast =
         Schema : SchemaInfo
         /// Gets the document that is being validated.
         Document : Document
+        /// Gets the named fragments whose spreads are inlined, by name: all of them except the ones that form a cycle.
+        InlinableFragments : IReadOnlyDictionary<string, FragmentDefinition>
     } with
 
         /// Gets the information about all the operations in the original document, including related GraphQL schema type information for them.
@@ -378,33 +380,40 @@ module Ast =
     /// fails are reported for every selection of it, each with the path of the selection.
     /// </para>
     /// </remarks>
-    let private checkOncePerField (check : SelectionInfo -> ValidationResult<GQLProblemDetails>) =
-        let results = Dictionary<struct (Field * string * bool), ValidationResult<GQLProblemDetails>> (selectedFieldComparer)
-        fun (selection : SelectionInfo) ->
-            let field = selectedField selection
-            match results.TryGetValue field with
-            | true, Success -> Success
-            | true, ValidationError errors ->
-                let path = Include (List.rev selection.Path)
-                errors
-                |> ErrorLimit.truncate
-                |> List.map (fun error -> { error with Path = path })
-                |> ValidationError
-            | false, _ ->
-                let result = check selection
-                results.Add (field, result)
-                result
+    let private checkOncePerField (ctx : ValidationContext) (check : SelectionInfo -> ValidationResult<GQLProblemDetails>) =
+        if ctx.InlinableFragments.Count = 0 then
+            // Only a spread brings a field into another selection set, so without fragments there is nothing to remember
+            check
+        else
+            let results = Dictionary<struct (Field * string * bool), ValidationResult<GQLProblemDetails>> (selectedFieldComparer)
+            fun (selection : SelectionInfo) ->
+                let field = selectedField selection
+                match results.TryGetValue field with
+                | true, Success -> Success
+                | true, ValidationError errors ->
+                    let path = Include (List.rev selection.Path)
+                    errors
+                    |> ErrorLimit.truncate
+                    |> List.map (fun error -> { error with Path = path })
+                    |> ValidationError
+                | false, _ ->
+                    let result = check selection
+                    results.Add (field, result)
+                    result
 
-    let private onAllSelections (ctx : ValidationContext) (onSelection : SelectionInfo -> ValidationResult<GQLProblemDetails>) =
-        let check = checkOncePerField onSelection
+    /// Checks every selection of the document: for the checks that cost no more than remembering their results
+    let private onEverySelection (ctx : ValidationContext) (check : SelectionInfo -> ValidationResult<GQLProblemDetails>) =
         let rec traverseSelections (selection : SelectionInfo) =
+            let result = check selection
             match selection.SelectionSet with
-            | [] -> check selection
+            | [] -> result
+            // A field without errors takes nothing from the limit, so the collector of the fields under it is enough
+            | selectionSet when result.IsSuccess -> selectionSet |> ValidationResult.collect traverseSelections
             | selectionSet ->
                 // A single collector gathers the errors of a field and those of the fields under it, so that they share the
                 // limit on errors: when their results are joined instead, every level can find as many errors as it allows
                 seq {
-                    check selection
+                    result
                     selectionSet |> ValidationResult.collect traverseSelections
                 }
                 |> ValidationResult.collect id
@@ -412,6 +421,10 @@ module Ast =
         |> ValidationResult.collect (fun def ->
             def.SelectionSet
             |> ValidationResult.collect traverseSelections)
+
+    /// Checks every selected field of the document, each once however many fragment spreads select it
+    let private onAllSelections (ctx : ValidationContext) (onSelection : SelectionInfo -> ValidationResult<GQLProblemDetails>) =
+        onEverySelection ctx (checkOncePerField ctx onSelection)
 
     let rec private getFragSelectionSetInfo
         (visitedFragments : string list)
@@ -527,7 +540,7 @@ module Ast =
         /// The deepest nesting level; the selection set itself is level 1, and each field selection set, inline fragment, fragment spread, and list or object of an argument adds one.
         Depth : int
         /// The fragment spreads with the level of the selection set that contains each of them.
-        Spreads : struct (string * int)[]
+        Spreads : ResizeArray<struct (string * int)>
     }
 
     /// Whether the value is a list or an object, which hold other values
@@ -553,9 +566,11 @@ module Ast =
                         if holdsValues item then
                             pending.Push (struct (item, depth + 1))
                 | ObjectValue fields ->
-                    for KeyValue (_, field) in fields do
+                    fields
+                    |> Map.iter (fun _ field ->
                         if holdsValues field then
                             pending.Push (struct (field, depth + 1))
+                    )
                 | _ -> ()
         deepest
 
@@ -610,7 +625,7 @@ module Ast =
                         pending.Push (struct (field.SelectionSet, level + 1))
                 | InlineFragment fragment -> pending.Push (struct (fragment.SelectionSet, level + 1))
                 | FragmentSpread spread -> spreads.Add (struct (spread.Name, level))
-        { Selections = selections; Depth = depth; Spreads = spreads.ToArray () }
+        { Selections = selections; Depth = depth; Spreads = spreads }
 
     let private getFragmentShapes (fragments : Dictionary<string, FragmentDefinition>) =
         let shapes = Dictionary<string, SelectionSetShape> (fragments.Count, StringComparer.Ordinal)
@@ -625,81 +640,66 @@ module Ast =
     /// Iterative Tarjan's strongly connected components algorithm, linear in the number of fragment spreads.
     /// </remarks>
     let private findCyclicFragments (shapes : Dictionary<string, SelectionSetShape>) =
-        let targets = Dictionary<string, string[]> (shapes.Count, StringComparer.Ordinal)
-        for KeyValue (name, shape) in shapes do
-            targets.Add (
-                name,
-                shape.Spreads
-                |> Seq.map (fun struct (target, _) -> target)
-                |> Seq.filter shapes.ContainsKey
-                |> Seq.distinct
-                |> Seq.toArray
-            )
         let indexes = Dictionary<string, int> (shapes.Count, StringComparer.Ordinal)
         let lowLinks = Dictionary<string, int> (shapes.Count, StringComparer.Ordinal)
         let onStack = HashSet<string> (StringComparer.Ordinal)
         let componentStack = Stack<string> ()
         let cyclic = HashSet<string> (StringComparer.Ordinal)
-        let mutable nextIndex = 0
+        // Each entry is a fragment and the position of the next of its spreads to follow
+        let pending = Stack<struct (string * int)> ()
         let visit (name : string) =
-            indexes.Add (name, nextIndex)
-            lowLinks.Add (name, nextIndex)
-            nextIndex <- nextIndex + 1
+            let index = indexes.Count
+            indexes.Add (name, index)
+            lowLinks.Add (name, index)
             componentStack.Push name
             onStack.Add name |> ignore
+            pending.Push (struct (name, 0))
         for root in shapes.Keys do
             if not (indexes.ContainsKey root) then
-                // Each entry is a fragment and the position of the next spread target to explore
-                let work = Stack<struct (string * int)> ()
                 visit root
-                work.Push (struct (root, 0))
-                while work.Count > 0 do
-                    let struct (name, position) = work.Pop ()
-                    let nameTargets = targets[name]
-                    if position < nameTargets.Length then
-                        work.Push (struct (name, position + 1))
-                        let target = nameTargets[position]
-                        if not (indexes.ContainsKey target) then
-                            visit target
-                            work.Push (struct (target, 0))
+                while pending.Count > 0 do
+                    let struct (name, position) = pending.Pop ()
+                    let spreads = shapes[name].Spreads
+                    if position < spreads.Count then
+                        pending.Push (struct (name, position + 1))
+                        let struct (target, _) = spreads[position]
+                        if String.Equals (target, name, StringComparison.Ordinal) then
+                            // A fragment that spreads itself is a cycle without any other fragment
+                            cyclic.Add name |> ignore
                         elif onStack.Contains target then
                             lowLinks[name] <- min (lowLinks[name]) (indexes[target])
+                        elif shapes.ContainsKey target && not (indexes.ContainsKey target) then
+                            visit target
                     else
-                        if work.Count > 0 then
-                            let struct (parent, _) = work.Peek ()
+                        if pending.Count > 0 then
+                            let struct (parent, _) = pending.Peek ()
                             lowLinks[parent] <- min (lowLinks[parent]) (lowLinks[name])
                         if lowLinks[name] = indexes[name] then
-                            // The fragment is the root of a strongly connected component: pop the whole component
-                            let componentNames = ResizeArray<string> ()
+                            // The fragment is the root of a strongly connected component, which is on top of the stack. The
+                            // component is a cycle when it has other fragments too
+                            let isCycle = not (String.Equals (componentStack.Peek (), name, StringComparison.Ordinal))
                             let mutable isRoot = false
                             while not isRoot do
                                 let componentName = componentStack.Pop ()
                                 onStack.Remove componentName |> ignore
-                                componentNames.Add componentName
-                                isRoot <- String.Equals (componentName, name, StringComparison.Ordinal)
-                            if componentNames.Count > 1 || Array.contains name nameTargets then
-                                for componentName in componentNames do
+                                if isCycle then
                                     cyclic.Add componentName |> ignore
+                                isRoot <- String.Equals (componentName, name, StringComparison.Ordinal)
         cyclic
 
     /// <summary>
-    /// The named fragments whose spreads are inlined while the document is validated: all of them except the ones that form a cycle.
+    /// The named fragments whose spreads are inlined while the document is validated, by name: all of them except the ones that
+    /// form a cycle.
     /// </summary>
     /// <remarks>
     /// Following the spreads of a cycle inlines every simple path through it, which grows factorially with the size of the cycle.
     /// The cycles themselves are reported by <see cref="validateFragmentsMustNotFormCycles"/>.
     /// </remarks>
-    let private getInlinableFragmentDefinitions (fragmentDefinitions : FragmentDefinition list) =
-        let cyclic =
-            fragmentDefinitions
-            |> getFragmentsByName
-            |> getFragmentShapes
-            |> findCyclicFragments
-        if cyclic.Count = 0 then
-            fragmentDefinitions
-        else
-            fragmentDefinitions
-            |> List.filter (fun fragment -> not (cyclic.Contains fragment.Name.Value))
+    let private getInlinableFragments (fragmentDefinitions : FragmentDefinition list) =
+        let fragments = getFragmentsByName fragmentDefinitions
+        for name in fragments |> getFragmentShapes |> findCyclicFragments do
+            fragments.Remove name |> ignore
+        fragments
 
     /// Adds two counts, stopping at the cap instead of overflowing
     let private addSaturated (cap : int64) (total : int64) (count : int64) =
@@ -723,10 +723,8 @@ module Ast =
     /// </para>
     /// </remarks>
     let internal measureDocument (selectionCap : int64) (ast : Document) : struct (int64 * int) =
-        let shapes =
-            getFragmentDefinitions ast
-            |> getFragmentsByName
-            |> getFragmentShapes
+        let fragments = getFragmentDefinitions ast |> getFragmentsByName
+        let shapes = getFragmentShapes fragments
         let cyclic = findCyclicFragments shapes
         let allFragmentSelections =
             (0L, shapes.Values)
@@ -748,7 +746,9 @@ module Ast =
                 else
                     reachesCycle <- reachesCycle || cyclic.Contains target
             struct (selections, depth, reachesCycle)
-        let pushMissingTargets (pending : Stack<string>) (shape : SelectionSetShape) =
+        // The fragments that are still to be inlined, each above those that spread it
+        let pending = Stack<string> ()
+        let pushMissingTargets (shape : SelectionSetShape) =
             let mutable pushed = false
             for spread in shape.Spreads do
                 let struct (target, _) = spread
@@ -758,22 +758,30 @@ module Ast =
             pushed
         let measure (shape : SelectionSetShape) =
             // Post-order over the spread targets, which form no cycle, so this terminates
-            let pending = Stack<string> ()
-            pushMissingTargets pending shape |> ignore
+            pushMissingTargets shape |> ignore
             while pending.Count > 0 do
                 let name = pending.Peek ()
                 if inlined.ContainsKey name then
                     pending.Pop () |> ignore
                 else
                     let nameShape = shapes[name]
-                    if not (pushMissingTargets pending nameShape) then
+                    if not (pushMissingTargets nameShape) then
                         pending.Pop () |> ignore
                         inlined.Add (name, inlineSpreads nameShape)
             inlineSpreads shape
+        let shapeOf (definition : Definition) =
+            match definition with
+            // The shapes of the fragments are known, except of one whose name an earlier fragment has
+            | FragmentDefinition fragment when
+                fragment.Name.IsSome
+                && LanguagePrimitives.PhysicalEquality fragments[fragment.Name.Value] fragment
+                ->
+                shapes[fragment.Name.Value]
+            | _ -> getSelectionSetShape definition.SelectionSet
         let mutable selections = 0L
         let mutable depth = 0
         for definition in ast.Definitions do
-            let struct (definitionSelections, definitionDepth, reachesCycle) = measure (getSelectionSetShape definition.SelectionSet)
+            let struct (definitionSelections, definitionDepth, reachesCycle) = measure (shapeOf definition)
             selections <- addSaturated selectionCap selections definitionSelections
             depth <- max depth definitionDepth
             // Validation follows everything that can nest by recursion, not only the selections
@@ -810,10 +818,7 @@ module Ast =
     /// Prepare a ValidationContext for the given Document and SchemaInfo to make validation operations easier.
     let internal getValidationContext (schemaInfo : SchemaInfo) (ast : Document) =
         let fragmentDefinitions = getFragmentDefinitions ast
-        let inlinableFragments =
-            fragmentDefinitions
-            |> getInlinableFragmentDefinitions
-            |> getFragmentsByName
+        let inlinableFragments = getInlinableFragments fragmentDefinitions
         let fragmentInfos =
             fragmentDefinitions
             |> List.vchoose (fun def -> voption {
@@ -848,6 +853,7 @@ module Ast =
             Definitions = fragmentInfos @ operationInfos
             Schema = schemaInfo
             Document = ast
+            InlinableFragments = inlinableFragments
         }
 
     /// Reports, in the order of their first definition, the operation names defined more than once.
@@ -855,15 +861,15 @@ module Ast =
         // Counted in one pass: counting every name against all definitions is quadratic in the number of operations
         let counts = Dictionary<string, int> (StringComparer.Ordinal)
         let names = ResizeArray<string> ()
-        for operation in getOperationDefinitions ctx.Document do
-            match operation.Name with
-            | ValueSome name ->
+        for definition in ctx.Document.Definitions do
+            match definition with
+            | OperationDefinition { Name = ValueSome name } ->
                 match counts.TryGetValue name with
                 | true, count -> counts[name] <- count + 1
                 | false, _ ->
                     counts.Add (name, 1)
                     names.Add name
-            | ValueNone -> ()
+            | _ -> ()
         names
         |> ValidationResult.collect (fun name ->
             let count = counts[name]
@@ -885,7 +891,9 @@ module Ast =
                 "An anonymous operation must be the only operation in a document. This document has at least one anonymous operation and more than one operation."
 
     let internal validateSubscriptionSingleRootField (ctx : ValidationContext) =
-        let fragments = getFragmentDefinitions ctx.Document |> getFragmentsByName
+        // Only a subscription needs them. Unlike the fragments that are inlined, they include those of a cycle, which the walk
+        // below follows once
+        let fragments = lazy (getFragmentDefinitions ctx.Document |> getFragmentsByName)
         ctx.Document.Definitions
         |> ValidationResult.collect (function
             | OperationDefinition def when def.OperationType = Subscription ->
@@ -908,23 +916,22 @@ module Ast =
                         | Field _ -> ()
                         | InlineFragment frag -> pending.Push frag.SelectionSet
                         | FragmentSpread spread when visitedFragments.Add spread.Name ->
-                            match fragments.TryGetValue spread.Name with
+                            match fragments.Value.TryGetValue spread.Name with
                             | true, frag -> pending.Push frag.SelectionSet
                             | false, _ -> ()
                         | FragmentSpread _ -> ()
-                // The message lists the names last found first
-                let fieldNames = namesInWalkOrder |> Seq.rev |> List.ofSeq
-                if fieldNames.Length <= 1 then
+                if namesInWalkOrder.Count <= 1 then
                     Success
                 else
-                    let fieldNamesAsString = System.String.Join (", ", fieldNames)
+                    // The message lists the names last found first
+                    let fieldNames = String.Join (", ", Seq.rev namesInWalkOrder)
                     match def.Name with
                     | ValueSome operationName ->
                         AstError.AsResult
-                            $"Subscription operations should have only one root field. Operation '%s{operationName}' has %i{fieldNames.Length} fields (%s{fieldNamesAsString})."
+                            $"Subscription operations should have only one root field. Operation '%s{operationName}' has %i{namesInWalkOrder.Count} fields (%s{fieldNames})."
                     | ValueNone ->
                         AstError.AsResult
-                            $"Subscription operations should have only one root field. Operation has %i{fieldNames.Length} fields (%s{fieldNamesAsString})."
+                            $"Subscription operations should have only one root field. Operation has %i{namesInWalkOrder.Count} fields (%s{fieldNames})."
             | _ -> Success)
 
     let internal validateSelectionFieldTypes (ctx : ValidationContext) =
@@ -1125,6 +1132,14 @@ module Ast =
         member _.FindConflict (path : string voption[], signature : int) =
             root.FindConflict (path, 0, signature, ValueNone)
 
+    /// Orders the names and arguments of fields. The structural comparer of F# boxes both struct tuples for every comparison.
+    let private signatureComparer =
+        Comparer<struct (string * Argument list)>.Create (fun struct (name, arguments) struct (otherName, otherArguments) ->
+            match String.CompareOrdinal (name, otherName) with
+            | 0 -> compare arguments otherArguments
+            | order -> order
+        )
+
     /// <summary>
     /// The state of the field selection merging rule for one document.
     /// </summary>
@@ -1139,7 +1154,7 @@ module Ast =
         // The structural hash of F# forgets the first items of a long list, so thousands of lists can be made to share a hash
         // code: the names and arguments of fields are numbered through a sorted dictionary instead, once for every field of
         // the document however often it is inlined
-        let signatures = SortedDictionary<struct (string * Argument list), int> (ComparisonIdentity.Structural)
+        let signatures = SortedDictionary<struct (string * Argument list), int> (signatureComparer)
         let fieldSignatures = Dictionary<Field, int> (HashIdentity.Reference)
 
         member val ErrorCount = 0 with get, set
@@ -1261,6 +1276,14 @@ module Ast =
         | TypeKind.UNION -> compositeShape
         | _ -> typeRef
 
+    /// Whether two fields return the same type. The schema has one reference for the type of each field, so most comparisons
+    /// end at the reference instead of going through the type.
+    let private returnSameType (first : SelectionInfo) (second : SelectionInfo) =
+        match first.FieldType, second.FieldType with
+        | ValueSome first, ValueSome second -> obj.ReferenceEquals (first, second) || first = second
+        | ValueNone, ValueNone -> true
+        | _ -> false
+
     /// <summary>
     /// Checks fields that share a response name, and then the fields they select, all together.
     /// </summary>
@@ -1285,12 +1308,22 @@ module Ast =
     /// <param name="checksSingleFields">Whether the fields under a field with a response name of its own are checked.</param>
     /// <param name="fields">The fields that share a response name.</param>
     let rec private fieldsCanMerge (state : FieldMergingState) (checksSingleFields : bool) (fields : struct (SelectionInfo * ObjectTypePath)[]) =
+        let struct (first, _) = fields[0]
         if state.IsOverBudget then
             Success
+        elif fields |> Array.forall (fun struct (field, _) -> returnSameType first field) then
+            // Fields that return one type are of one shape, so there is nothing to group
+            let identical = fieldsMustBeIdentical state fields
+            if
+                state.IsOverBudget
+                || fields |> Array.forall (fun struct (field, _) -> field.SelectionSet.IsEmpty)
+            then
+                identical
+            else
+                identical @@ selectionSetsCanMerge state checksSingleFields fields
         else
             // Only the selections of fields of one shape are merged, so those of different shapes are checked apart
             let fieldsByShape = fields.ToLookup (fun struct (field, _) -> field.FieldType |> ValueOption.map responseShape)
-            let struct (first, _) = fields[0]
             let sameShape =
                 fieldsByShape
                 |> Seq.skip 1
@@ -1309,7 +1342,7 @@ module Ast =
                     let struct (first, _) = Seq.head fieldsOfShape
                     let returnDifferentTypes =
                         fieldsOfShape
-                        |> Seq.exists (fun struct (field, _) -> field.FieldType <> first.FieldType)
+                        |> Seq.exists (fun struct (field, _) -> not (returnSameType first field))
                     selectionSetsCanMerge state (checksSingleFields || returnDifferentTypes) fieldsOfShape
                 ))
 
@@ -1333,11 +1366,14 @@ module Ast =
         =
         selections.ToLookup ((fun struct (field, _) -> field.AliasOrName), StringComparer.Ordinal)
         |> ValidationResult.collect (fun sameName ->
-            match Seq.toArray sameName with
-            | [| _ |] when not checksSingleFields -> Success
-            // The field has nothing to be compared with, but the fields that it selects may conflict with each other
-            | [| _ |] as field -> selectionSetsCanMerge state checksSingleFields field
-            | fields -> fieldsCanMerge state checksSingleFields fields
+            // A group of a lookup knows its size, so only the fields that are compared are copied to an array
+            if sameName.Count () > 1 then
+                fieldsCanMerge state checksSingleFields (Seq.toArray sameName)
+            elif checksSingleFields then
+                // The field has nothing to be compared with, but the fields that it selects may conflict with each other
+                selectionSetsCanMerge state checksSingleFields sameName
+            else
+                Success
         )
 
     /// The field selection merging rule, stopping once it has found more than the given number of errors.
@@ -1345,9 +1381,14 @@ module Ast =
         let state = FieldMergingState maxErrors
         ctx.Definitions
         |> ValidationResult.collect (fun def ->
-            def.SelectionSet
-            |> Seq.map (fun selection -> struct (selection, state.PathOf (ValueNone, selection)))
-            |> selectionsCanMerge state false
+            match def.SelectionSet with
+            // A single selection has nothing to be merged with
+            | []
+            | [ _ ] -> Success
+            | selectionSet ->
+                selectionSet
+                |> Seq.map (fun selection -> struct (selection, state.PathOf (ValueNone, selection)))
+                |> selectionsCanMerge state false
         )
 
     let internal validateFieldSelectionMerging (ctx : ValidationContext) =
@@ -1568,7 +1609,7 @@ module Ast =
                 )
         | ValueNone -> Success
 
-    let internal validateFragmentsOnCompositeTypes (ctx : ValidationContext) = onAllSelections ctx checkFragmentOnCompositeType
+    let internal validateFragmentsOnCompositeTypes (ctx : ValidationContext) = onEverySelection ctx checkFragmentOnCompositeType
 
     let internal validateFragmentsMustBeUsed (ctx : ValidationContext) =
         let rec getSpreadNames (acc : Set<string>) =
@@ -1614,7 +1655,14 @@ module Ast =
                 AstError.AsResult ($"Fragment spread '%s{spread.Name}' refers to a non-existent fragment definition in the document.", path)
 
     let internal validateFragmentSpreadTargetDefined (ctx : ValidationContext) =
-        let fragmentDefinitionNames = HashSet<string> (ctx.FragmentDefinitions |> Seq.vchoose _.Name, StringComparer.Ordinal)
+        let fragmentDefinitionNames =
+            HashSet<string> (
+                ctx.Definitions
+                |> Seq.vchoose (function
+                    | FragmentDefinitionInfo fragment -> fragment.Name
+                    | OperationDefinitionInfo _ -> ValueNone),
+                StringComparer.Ordinal
+            )
         ctx.Document.Definitions
         |> ValidationResult.collect (function
             | FragmentDefinition frag ->
@@ -1628,17 +1676,12 @@ module Ast =
 
     /// Reports, in definition order, every fragment that is part of a fragment spread cycle, including fragments that spread themselves.
     let internal validateFragmentsMustNotFormCycles (ctx : ValidationContext) =
-        let fragmentDefinitions = getFragmentDefinitions ctx.Document
-        let cyclic =
-            fragmentDefinitions
-            |> getFragmentsByName
-            |> getFragmentShapes
-            |> findCyclicFragments
         let reported = HashSet<string> (StringComparer.Ordinal)
-        fragmentDefinitions
+        getFragmentDefinitions ctx.Document
         |> ValidationResult.collect (fun fragment ->
             let name = fragment.Name.Value
-            if cyclic.Contains name && reported.Add name then
+            // All the fragments are inlined, except those that are part of a cycle
+            if not (ctx.InlinableFragments.ContainsKey name) && reported.Add name then
                 AstError.AsResult $"Fragment '%s{name}' is making a cyclic reference."
             else
                 Success
@@ -1648,12 +1691,13 @@ module Ast =
     /// The names of the types that an object of a type can be taken for: the type itself and its possible types.
     /// </summary>
     /// <remarks>
-    /// An interface may have thousands of possible types, so they are listed once for every type of the schema instead of for
-    /// every fragment.
+    /// An interface may have thousands of possible types, so they are listed once for every type of the schema, and compared
+    /// once with those of another type, instead of for every fragment.
     /// </remarks>
     [<Sealed>]
     type private PossibleTypeNames () =
         let namesByType = Dictionary<string, HashSet<string>> (StringComparer.Ordinal)
+        let overlaps = Dictionary<struct (string * string), bool> ()
 
         let namesOf (introspectionType : IntrospectionType) =
             match namesByType.TryGetValue introspectionType.Name with
@@ -1669,10 +1713,25 @@ module Ast =
 
         /// Whether an object can be of both types
         member _.Overlap (first : IntrospectionType, second : IntrospectionType) =
-            let first = namesOf first
-            let second = namesOf second
-            // The set given to Overlaps is gone through, so it is the smaller one
-            if first.Count < second.Count then second.Overlaps first else first.Overlaps second
+            // Two types overlap in either order, so a pair has one entry
+            let pair =
+                if String.CompareOrdinal (first.Name, second.Name) <= 0 then
+                    struct (first.Name, second.Name)
+                else
+                    struct (second.Name, first.Name)
+            match overlaps.TryGetValue pair with
+            | true, overlap -> overlap
+            | false, _ ->
+                let first = namesOf first
+                let second = namesOf second
+                // The set given to Overlaps is gone through, so it is the smaller one
+                let overlap =
+                    if first.Count < second.Count then
+                        second.Overlaps first
+                    else
+                        first.Overlaps second
+                overlaps.Add (pair, overlap)
+                overlap
 
     let private checkFragmentSpreadIsPossibleInSelection
         (possibleTypes : PossibleTypeNames)
@@ -1717,6 +1776,9 @@ module Ast =
                 (LanguagePrimitives.PhysicalHash value * 397) ^^^ typeRef.GetHashCode ()
         }
 
+    /// The variables of a value that uses none, shared by all such values: a set is not changed after its value is walked
+    let private noVariables = HashSet<string> (StringComparer.Ordinal)
+
     /// What is wrong with a part of a value that is coerced to a type
     [<RequireQualifiedAccess; Struct>]
     type private DiagnosticKind =
@@ -1753,19 +1815,30 @@ module Ast =
     /// Everything that is wrong with a value coerced to a type, in the order in which its errors are reported
     type private ValueDiagnostics = {
         /// All the diagnostics in order
-        Events : Diagnostic[]
+        Events : ResizeArray<Diagnostic>
         /// The positions of the events that are errors, that is, all but the uses of variables
-        Reasons : int[]
+        Reasons : ResizeArray<int>
         /// The positions of the uses of each variable in the events, so that the uses of the variables that cause errors
         /// are found without going through the others
-        Uses : Dictionary<string, int[]>
-    }
+        Uses : Dictionary<string, ResizeArray<int>>
+    } with
 
-    let private noDiagnostics = {
-        Events = [||]
-        Reasons = [||]
-        Uses = Dictionary<string, int[]> (StringComparer.Ordinal)
-    }
+        static member Create () = {
+            Events = ResizeArray ()
+            Reasons = ResizeArray ()
+            Uses = Dictionary<string, ResizeArray<int>> (StringComparer.Ordinal)
+        }
+
+    /// The diagnostics of every value that has none, which nobody adds to
+    let private noDiagnostics = ValueDiagnostics.Create ()
+
+    /// What makes the use of a variable an error in the operation that defines it
+    type private VariableErrors =
+        /// The default value of the variable can not be coerced to the type of the variable, so each use is an error for
+        /// everything that is wrong with it
+        | InvalidDefaultValue of ValueDiagnostics
+        /// The type of the variable is not an input type that the schema defines, so each use is an error
+        | UnknownType
 
     /// Collects the diagnostics that the walk of a value finds
     [<Sealed>]
@@ -1773,39 +1846,36 @@ module Ast =
         /// <param name="limit">The number of errors beyond which no more are reported, so the rest of the value is not walked.</param>
         (limit : int) =
 
-        let events = ResizeArray<Diagnostic> ()
-        let reasons = ResizeArray<int> ()
-        let uses = Dictionary<string, ResizeArray<int>> (StringComparer.Ordinal)
+        // Most values are right, so the collections are created for the first diagnostic only
+        let mutable diagnostics = noDiagnostics
+
+        // Adds the diagnostic and returns its position
+        let add (diagnostic : Diagnostic) =
+            if diagnostics.Events.Count = 0 then
+                diagnostics <- ValueDiagnostics.Create ()
+            diagnostics.Events.Add diagnostic
+            diagnostics.Events.Count - 1
 
         /// Whether more errors are found than are reported
-        member _.IsFull = reasons.Count > limit
+        member _.IsFull = diagnostics.Reasons.Count > limit
 
         /// Adds what is wrong with the part of the value that has the name
         member _.AddReason (kind : DiagnosticKind, name : string | null, typeName : string, fieldName : string) =
-            reasons.Add events.Count
-            events.Add { Kind = kind; Name = name; TypeName = typeName; FieldName = fieldName }
+            let position = add { Kind = kind; Name = name; TypeName = typeName; FieldName = fieldName }
+            diagnostics.Reasons.Add position
 
         /// Adds the use of a variable in the part of the value that has the name
         member _.AddUse (variableName : string, name : string | null) =
-            let position = events.Count
-            events.Add { Kind = DiagnosticKind.VariableUse; Name = name; TypeName = ""; FieldName = variableName }
-            match uses.TryGetValue variableName with
+            let position = add { Kind = DiagnosticKind.VariableUse; Name = name; TypeName = ""; FieldName = variableName }
+            match diagnostics.Uses.TryGetValue variableName with
             | true, positions -> positions.Add position
-            | false, _ -> uses.Add (variableName, ResizeArray [ position ])
+            | false, _ ->
+                let positions = ResizeArray<int> ()
+                positions.Add position
+                diagnostics.Uses.Add (variableName, positions)
 
         /// The diagnostics collected
-        member _.Build () =
-            if events.Count = 0 then
-                noDiagnostics
-            else
-                let usesByVariable = Dictionary<string, int[]> (uses.Count, StringComparer.Ordinal)
-                for KeyValue (variableName, positions) in uses do
-                    usesByVariable.Add (variableName, positions.ToArray ())
-                {
-                    Events = events.ToArray ()
-                    Reasons = reasons.ToArray ()
-                    Uses = usesByVariable
-                }
+        member _.Diagnostics = diagnostics
 
     /// <summary>
     /// The state of the input value rule for one document: the values already found coercible, what is wrong with the
@@ -1816,7 +1886,7 @@ module Ast =
     /// Every operation checks the argument values of the fragments it spreads, so the values of a fragment spread by
     /// thousands of operations would be checked thousands of times. Whether a value can be coerced does not depend on
     /// the operation, except through the default values of the variables used in it, so each value is checked once,
-    /// and each operation checks only the variables it defines that the value uses.
+    /// and each operation looks only for the variables whose default values are wrong in it.
     /// </para>
     /// <para>
     /// The same goes for the value that can not be coerced: what is wrong with it is found once, and each operation that
@@ -1828,13 +1898,9 @@ module Ast =
         /// <param name="schemaInfo">The schema the document is validated against.</param>
         (schemaInfo : SchemaInfo) =
 
-        let variableTypes = Dictionary<VariableDefinition, IntrospectionTypeRef option> (HashIdentity.Reference)
-        let variableUsages =
-            Dictionary<struct (InputValue * IntrospectionTypeRef), Dictionary<string, string> voption> (valueTypeComparer)
+        let usedVariables = Dictionary<struct (InputValue * IntrospectionTypeRef), HashSet<string> voption> (valueTypeComparer)
 
         let literalDiagnostics = Dictionary<struct (InputValue * IntrospectionTypeRef), ValueDiagnostics> (valueTypeComparer)
-
-        let defaultValueDiagnostics = Dictionary<struct (InputValue * IntrospectionTypeRef), ValueDiagnostics> (valueTypeComparer)
 
         let inputFields = Dictionary<string, struct (Dictionary<string, IntrospectionTypeRef> * string[])> (StringComparer.Ordinal)
 
@@ -1866,12 +1932,14 @@ module Ast =
             | ValueSome [||] -> true
             | _ -> false
 
-        // Whether the value can be coerced to the type apart from the variables in it, which are added to the usages
-        // with the name of the argument or input field each is first used in, as the errors of checkInputValue name them
-        let rec isCoercible (typeRef : IntrospectionTypeRef) (name : string) (value : InputValue) (usages : Dictionary<string, string>) =
+        // The variables of the value that is walked. Most values use none, so a set is created for the first variable only
+        let mutable used = noVariables
+
+        // Whether the value can be coerced to the type apart from the variables in it, whose names are added to the used ones
+        let rec isCoercible (typeRef : IntrospectionTypeRef) (value : InputValue) =
             match value with
             | NullValue -> typeRef.Kind <> TypeKind.NON_NULL
-            | _ when typeRef.Kind = TypeKind.NON_NULL -> isCoercible typeRef.OfType.Value name value usages
+            | _ when typeRef.Kind = TypeKind.NON_NULL -> isCoercible typeRef.OfType.Value value
             | IntValue _ ->
                 match typeRef.Name, typeRef.Kind with
                 | ValueSome ("ID" | "Int" | "Long" | "Float"), TypeKind.SCALAR -> true
@@ -1888,7 +1956,7 @@ module Ast =
                 match typeRef.Kind with
                 | TypeKind.LIST when typeRef.OfType.IsSome ->
                     values
-                    |> List.forall (fun item -> isCoercible typeRef.OfType.Value name item usages)
+                    |> List.forall (isCoercible typeRef.OfType.Value)
                 | _ -> false
             | ObjectValue props ->
                 match typeRef.Kind with
@@ -1902,18 +1970,19 @@ module Ast =
                         let struct (fieldTypes, requiredFields) = getInputFields inputType
                         requiredFields |> Array.forall props.ContainsKey
                         && props
-                           |> Seq.forall (fun (KeyValue (fieldName, fieldValue)) ->
+                           |> Map.forall (fun fieldName fieldValue ->
                                match fieldTypes.TryGetValue fieldName with
-                               | true, fieldType -> isCoercible fieldType fieldName fieldValue usages
+                               | true, fieldType -> isCoercible fieldType fieldValue
                                | false, _ -> false
                            )
                     | ValueNone -> false
                 | _ -> false
             | VariableName variableName ->
-                // Whether the default value of a variable can be coerced does not depend on how often the value uses it,
-                // whereas every operation checks each variable listed: the diagnostic of each use is left to walk
-                if not (usages.ContainsKey variableName) then
-                    usages.Add (variableName, name)
+                // Every operation goes through the variables listed, so a variable is listed once however often the value uses it:
+                // the diagnostic of each use is left to walk
+                if used.Count = 0 then
+                    used <- HashSet<string> (StringComparer.Ordinal)
+                used.Add variableName |> ignore
                 true
 
         // Finds in order what is wrong with the value, as the errors of the value are reported, and the variables used in it:
@@ -1990,27 +2059,21 @@ module Ast =
             | VariableName _ when inDefaultValue -> ()
             | VariableName variableName -> builder.AddUse (variableName, name)
 
-        member _.Schema = schemaInfo
+        let findDiagnostics (inDefaultValue : bool) (typeRef : IntrospectionTypeRef) (value : InputValue) =
+            let builder = DiagnosticsBuilder (ErrorLimit.current ())
+            walk inDefaultValue typeRef null value builder
+            builder.Diagnostics
 
-        /// The input type of the variable, if the schema defines it
-        member _.TryGetVariableType (definition : VariableDefinition) =
-            match variableTypes.TryGetValue definition with
-            | true, found -> found
-            | false, _ ->
-                let found = schemaInfo.TryGetInputType definition.Type
-                variableTypes.Add (definition, found)
-                found
-
-        /// The variables used in a value, each with the name of the argument or input field it is first used in, when the
-        /// value can be coerced to the type apart from them, and nothing when it cannot.
-        member _.TryGetVariableUsages (typeRef : IntrospectionTypeRef, name : string, value : InputValue) =
+        /// The names of the variables used in a value, when the value can be coerced to the type apart from them, and nothing
+        /// when it cannot.
+        member _.TryGetUsedVariables (typeRef : IntrospectionTypeRef, value : InputValue) =
             let key = struct (value, typeRef)
-            match variableUsages.TryGetValue key with
+            match usedVariables.TryGetValue key with
             | true, found -> found
             | false, _ ->
-                let usages = Dictionary<string, string> (StringComparer.Ordinal)
-                let found = if isCoercible typeRef name value usages then ValueSome usages else ValueNone
-                variableUsages.Add (key, found)
+                used <- noVariables
+                let found = if isCoercible typeRef value then ValueSome used else ValueNone
+                usedVariables.Add (key, found)
                 found
 
         /// <summary>
@@ -2019,50 +2082,46 @@ module Ast =
         /// </summary>
         /// <remarks>
         /// The value is walked once for each type that it is coerced to, whichever arguments use it: the errors are made
-        /// up of the diagnostics when they are reported, as a default value is coerced for the arguments using its variable.
+        /// up of the diagnostics when they are reported.
         /// </remarks>
-        member _.GetDiagnostics (inDefaultValue : bool, typeRef : IntrospectionTypeRef, value : InputValue) =
-            let cache = if inDefaultValue then defaultValueDiagnostics else literalDiagnostics
+        member _.GetDiagnostics (typeRef : IntrospectionTypeRef, value : InputValue) =
             let key = struct (value, typeRef)
-            match cache.TryGetValue key with
+            match literalDiagnostics.TryGetValue key with
             | true, found -> found
             | false, _ ->
-                let builder = DiagnosticsBuilder (ErrorLimit.current ())
-                walk inDefaultValue typeRef null value builder
-                let found = builder.Build ()
-                cache.Add (key, found)
+                let found = findDiagnostics false typeRef value
+                literalDiagnostics.Add (key, found)
                 found
 
-    /// Whether the default value of every variable used in a value can be coerced to the type of the variable, apart from
-    /// the variables in it
-    let private defaultValuesAreCoercible
-        (state : InputValueState)
-        (variables : IReadOnlyDictionary<string, VariableDefinition>)
-        (usages : IReadOnlyDictionary<string, string>)
-        =
-        let isCoercible (variableName : string) (name : string) =
-            match variables.TryGetValue variableName with
-            | true, definition when definition.DefaultValue.IsSome ->
-                match state.TryGetVariableType definition with
-                // A default value must be a constant: the variables in it are reported by
-                // validateVariableDefaultValuesAreConstant and never followed, so only the rest of the value is checked
+        /// <summary>
+        /// What makes the use of a variable an error in the operation that defines it, or nothing when a value may use it.
+        /// </summary>
+        member _.TryGetVariableErrors (definition : VariableDefinition) =
+            match definition.DefaultValue with
+            | Some defaultValue ->
+                match schemaInfo.TryGetInputType definition.Type with
                 | Some variableType ->
-                    let usages = state.TryGetVariableUsages (variableType, name, definition.DefaultValue.Value)
-                    usages.IsSome
-                | None -> false
-            | _ -> true
-        // Only a variable that the operation defines and the value uses can have a default value that does not coerce, so
-        // the smaller of the two sets is walked: an operation spreading a fragment that uses thousands of variables would
-        // otherwise walk all of them to find the few it defines
-        if variables.Count <= usages.Count then
-            variables
-            |> Seq.forall (fun (KeyValue (variableName, _)) ->
-                match usages.TryGetValue variableName with
-                | true, name -> isCoercible variableName name
-                | false, _ -> true
-            )
-        else
-            usages |> Seq.forall (fun (KeyValue (variableName, name)) -> isCoercible variableName name)
+                    // A default value must be a constant: the variables in it are reported by
+                    // validateVariableDefaultValuesAreConstant and never followed, so only the rest of the value is checked
+                    let diagnostics = findDiagnostics true variableType defaultValue
+                    if diagnostics.Reasons.Count > 0 then
+                        ValueSome (InvalidDefaultValue diagnostics)
+                    else
+                        ValueNone
+                | None -> ValueSome UnknownType
+            | None -> ValueNone
+
+    /// Whether a value uses none of the variables whose use is an error in an operation
+    let private usesNoneOf (invalidVariables : IReadOnlyDictionary<string, VariableErrors>) (used : HashSet<string>) =
+        // The variables of most operations are all right. Otherwise the smaller of the two sets is walked: an operation
+        // spreading a fragment that uses thousands of variables would walk all of them to find the few that are wrong in it
+        invalidVariables.Count = 0
+        || (if invalidVariables.Count <= used.Count then
+                invalidVariables.Keys
+                |> Seq.forall (fun name -> not (used.Contains name))
+            else
+                used
+                |> Seq.forall (fun name -> not (invalidVariables.ContainsKey name)))
 
     /// The message of the error that a diagnostic is reported as, for the argument that the walk of the value started at
     let private describe (argumentName : string) (diagnostic : Diagnostic) =
@@ -2083,14 +2142,6 @@ module Ast =
         | DiagnosticKind.VariableUse ->
             $"Argument field or value named '%s{name}' can not be coerced. It does not match a valid literal representation for the type."
 
-    /// What the uses of a variable in a value add to the errors of the value in an operation that defines the variable
-    type private VariableErrors =
-        /// The default value of the variable can not be coerced to the type of the variable, so each use is an error for
-        /// everything that is wrong with it
-        | InvalidDefaultValue of ValueDiagnostics
-        /// The type of the variable is not an input type that the schema defines, so each use is an error
-        | UnknownType
-
     /// <summary>
     /// A cursor over the positions, in order, of the events of a value that are errors in an operation: either the errors of
     /// the value apart from the variables in it, or the uses of a single variable.
@@ -2098,13 +2149,16 @@ module Ast =
     [<Sealed>]
     type private ErrorPositions
         /// <param name="positions">The positions in the events of the value, in order, of at least one event.</param>
-        /// <param name="variable">The definition of the variable whose uses the positions are, or nothing for the errors of the value.</param>
-        (positions : int[], variable : VariableDefinition voption) =
+        /// <param name="variableErrors">
+        /// What makes each use an error, for the uses of a variable, or nothing for the errors of the value.
+        /// </param>
+        (positions : ResizeArray<int>, variableErrors : VariableErrors voption) =
 
         let mutable index = 0
 
-        /// The variable whose uses the positions are, or nothing for the errors of the value apart from the variables in it
-        member _.Variable = variable
+        /// What makes each use an error, for the uses of a variable, or nothing for the errors of the value apart from the
+        /// variables in it
+        member _.VariableErrors = variableErrors
 
         /// The position of the event that is next
         member _.Current = positions[index]
@@ -2112,122 +2166,123 @@ module Ast =
         /// Moves on to the next event, and whether there is one
         member _.MoveNext () =
             index <- index + 1
-            index < positions.Length
+            index < positions.Count
 
     /// Orders the cursors by the position each is at. No two are at the same position, as an event is an error of the value
     /// or a use of one variable, so a sorted set of them keeps every one.
     let private byCurrentPosition =
         Comparer<ErrorPositions>.Create (fun first second -> first.Current.CompareTo second.Current)
 
+    /// <summary>
+    /// Checks the values of the arguments of a selected field in an operation.
+    /// </summary>
+    /// <param name="state">What is known about the values of the document.</param>
+    /// <param name="invalidVariables">The variables of the operation whose use is an error, by name.</param>
+    /// <param name="selection">The field, with the path that its errors are reported at.</param>
     let private checkInputValue
         (state : InputValueState)
-        (variables : IReadOnlyDictionary<string, VariableDefinition>)
+        (invalidVariables : IReadOnlyDictionary<string, VariableErrors>)
         (selection : SelectionInfo)
         =
-        let schemaInfo = state.Schema
         let report (message : string) = AstError.AsResult (message, selection.Path)
-        // What the uses of the variable are in an operation that defines it with a default value, which is nothing when the
-        // default value can be coerced
-        let variableErrors (definition : VariableDefinition) =
-            match state.TryGetVariableType definition with
-            | Some variableType ->
-                let defaults = state.GetDiagnostics (true, variableType, definition.DefaultValue.Value)
-                if defaults.Reasons.Length > 0 then ValueSome (InvalidDefaultValue defaults) else ValueNone
-            | None -> ValueSome UnknownType
-        // Reports every error of the value in order, from what was found in the value once: run only once the value or the
-        // default value of a variable used in it is known not to coerce, so that a valid value is walked once per document
+        // Reports every error of the value in order, from what was found in the value once: run only once the value is known
+        // not to coerce, or to use a variable whose use is an error, so that a valid value is walked once per document
         // instead of once per operation, and an invalid value is walked once instead of once per operation reporting it
         let reportDiagnostics (argumentName : string) (diagnostics : ValueDiagnostics) =
-            // The errors of the value apart from the variables in it, and the uses of the variables that the operation
-            // defines with a default value: the others are not errors, and so not gone through. All the uses of a variable are
-            // errors when its default value can not be coerced or its type is not known, and none otherwise, which is found
-            // when a use of the variable is reached: the default value is coerced once for the document, so every use after
-            // the first finds that again at once.
+            // The errors of the value apart from the variables in it, and the uses of the variables whose use is an error: the
+            // other uses are not gone through
             let pending = SortedSet<ErrorPositions> (byCurrentPosition)
-            if diagnostics.Reasons.Length > 0 then
+            if diagnostics.Reasons.Count > 0 then
                 pending.Add (ErrorPositions (diagnostics.Reasons, ValueNone)) |> ignore
-            let consider (usePositions : int[]) (definition : VariableDefinition) =
-                pending.Add (ErrorPositions (usePositions, ValueSome definition)) |> ignore
-            // The smaller of the variables of the operation and those of the value is walked, as in defaultValuesAreCoercible
+            let consider (usePositions : ResizeArray<int>) (variableErrors : VariableErrors) =
+                pending.Add (ErrorPositions (usePositions, ValueSome variableErrors))
+                |> ignore
+            // The smaller of the invalid variables of the operation and those of the value is walked, as in usesNoneOf
             let uses = diagnostics.Uses
-            if variables.Count <= uses.Count then
-                for KeyValue (variableName, definition) in variables do
+            if invalidVariables.Count <= uses.Count then
+                for KeyValue (variableName, variableErrors) in invalidVariables do
                     match uses.TryGetValue variableName with
-                    | true, usePositions -> consider usePositions definition
+                    | true, usePositions -> consider usePositions variableErrors
                     | false, _ -> ()
             else
                 for KeyValue (variableName, usePositions) in uses do
-                    match variables.TryGetValue variableName with
-                    | true, definition -> consider usePositions definition
+                    match invalidVariables.TryGetValue variableName with
+                    | true, variableErrors -> consider usePositions variableErrors
                     | false, _ -> ()
             // The errors are made one at a time, in the order of the value, and handed to a single collector, so the replay
-            // stops at the limit even when a single use of a variable adds more errors than that, and neither the uses that
-            // follow nor the default values of the variables that are used after them are looked at.
+            // stops at the limit even when a single use of a variable adds more errors than that, and the uses that follow are
+            // not looked at.
             seq {
                 while pending.Count > 0 do
                     let source = pending.Min
                     pending.Remove source |> ignore
                     let diagnostic = diagnostics.Events[source.Current]
-                    let failure = source.Variable |> ValueOption.bind variableErrors
-                    if source.Variable.IsNone || failure.IsSome then
-                        if source.MoveNext () then
-                            pending.Add source |> ignore
-                        match failure with
-                        | ValueSome (InvalidDefaultValue defaults) ->
-                            // The default value is reported for the argument or input field that uses the variable
-                            let useName =
-                                match diagnostic.Name with
-                                | null -> argumentName
-                                | useName -> useName
-                            for reason in defaults.Events do
-                                yield report (describe useName reason)
-                        | _ -> yield report (describe argumentName diagnostic)
+                    if source.MoveNext () then
+                        pending.Add source |> ignore
+                    match source.VariableErrors with
+                    | ValueSome (InvalidDefaultValue defaults) ->
+                        // The default value is reported for the argument or input field that uses the variable
+                        let useName =
+                            match diagnostic.Name with
+                            | null -> argumentName
+                            | useName -> useName
+                        for reason in defaults.Events do
+                            yield report (describe useName reason)
+                    | ValueSome UnknownType
+                    | ValueNone -> yield report (describe argumentName diagnostic)
             }
             |> ValidationResult.collect id
         selection.Field.Arguments
         |> ValidationResult.collect (fun arg ->
             match selection.InputValues |> Array.vtryFind (fun x -> x.Name = arg.Name) with
             | ValueSome input ->
-                match state.TryGetVariableUsages (input.Type, arg.Name, arg.Value) with
-                | ValueSome usages when defaultValuesAreCoercible state variables usages -> Success
-                | _ -> reportDiagnostics arg.Name (state.GetDiagnostics (false, input.Type, arg.Value))
+                match state.TryGetUsedVariables (input.Type, arg.Value) with
+                | ValueSome used when used |> usesNoneOf invalidVariables -> Success
+                | _ -> reportDiagnostics arg.Name (state.GetDiagnostics (input.Type, arg.Value))
             | ValueNone -> Success
         )
 
+    /// The variables whose use is an error in a fragment, or in an operation that has no variables
+    let private noInvalidVariables : IReadOnlyDictionary<string, VariableErrors> =
+        Dictionary<string, VariableErrors> (StringComparer.Ordinal)
+
     /// <summary>
-    /// The variables of an operation that have a default value, by name, the first definition of a name winning as in the
-    /// rest of validation.
+    /// The variables of an operation whose use is an error, by name, the first definition of a name winning as in the rest of
+    /// validation.
     /// </summary>
     /// <remarks>
-    /// Only a default value can fail to coerce where a variable is used, and every operation spreading a fragment goes
-    /// through these variables for each argument of it, so the others are left out.
+    /// Every operation looks for these variables in each field of the fragments it spreads, so the variables that values may
+    /// use, which are all of them in most operations, are left out.
     /// </remarks>
-    let private variablesWithDefaults (definitions : VariableDefinition list) : IReadOnlyDictionary<string, VariableDefinition> =
-        let names = HashSet<string> (StringComparer.Ordinal)
-        let variables = Dictionary<string, VariableDefinition> (StringComparer.Ordinal)
-        for definition in definitions do
-            if names.Add definition.VariableName && definition.DefaultValue.IsSome then
-                variables.Add (definition.VariableName, definition)
-        variables
+    let private invalidVariablesOf
+        (state : InputValueState)
+        (definitions : VariableDefinition list)
+        : IReadOnlyDictionary<string, VariableErrors> =
+        match definitions with
+        | [] -> noInvalidVariables
+        | _ ->
+            let names = HashSet<string> (StringComparer.Ordinal)
+            let invalidVariables = Dictionary<string, VariableErrors> (StringComparer.Ordinal)
+            for definition in definitions do
+                if names.Add definition.VariableName then
+                    state.TryGetVariableErrors definition
+                    |> ValueOption.iter (fun variableErrors -> invalidVariables.Add (definition.VariableName, variableErrors))
+            invalidVariables
 
-    /// The variables that each argument of the field uses, when the values of all the arguments can be coerced apart
-    /// from the variables in them. The arguments that use no variable are left out
-    let private tryGetLiteralUsages (state : InputValueState) (selection : SelectionInfo) =
-        let usages = ResizeArray<IReadOnlyDictionary<string, string>> ()
-        let coercible =
-            selection.Field.Arguments
-            |> List.forall (fun arg ->
-                match selection.InputValues |> Array.vtryFind (fun x -> x.Name = arg.Name) with
-                | ValueSome input ->
-                    match state.TryGetVariableUsages (input.Type, arg.Name, arg.Value) with
-                    | ValueSome used ->
-                        if used.Count > 0 then
-                            usages.Add used
-                        true
-                    | ValueNone -> false
-                | ValueNone -> true
-            )
-        if coercible then ValueSome (usages.ToArray ()) else ValueNone
+    /// The variables that the arguments of the field use, each once however many of the arguments use it
+    let private variablesUsedBy (state : InputValueState) (selection : SelectionInfo) =
+        let mutable names = noVariables
+        for arg in selection.Field.Arguments do
+            match selection.InputValues |> Array.vtryFind (fun x -> x.Name = arg.Name) with
+            | ValueSome input ->
+                match state.TryGetUsedVariables (input.Type, arg.Value) with
+                | ValueSome used when used.Count > 0 ->
+                    if names.Count = 0 then
+                        names <- HashSet<string> (StringComparer.Ordinal)
+                    names.UnionWith used
+                | _ -> ()
+            | ValueNone -> ()
+        names
 
     /// <summary>
     /// The input value rule.
@@ -2238,31 +2293,33 @@ module Ast =
     /// </remarks>
     let internal validateInputValues (ctx : ValidationContext) =
         let state = InputValueState ctx.Schema
-        let noVariables = variablesWithDefaults []
         // The literal values of a field are the same in every definition that selects it, so once they pass, only the
-        // default values of the variables that the field uses are left to check in the definitions that follow
-        let literalUsages =
-            Dictionary<struct (Field * string * bool), IReadOnlyDictionary<string, string>[]> (selectedFieldComparer)
-        let checkField (variables : IReadOnlyDictionary<string, VariableDefinition>) (selection : SelectionInfo) =
+        // variables that the field uses are left to check in the definitions that follow
+        let usedVariables = Dictionary<struct (Field * string * bool), HashSet<string>> (selectedFieldComparer)
+        let checkField (invalidVariables : IReadOnlyDictionary<string, VariableErrors>) (selection : SelectionInfo) =
             let field = selectedField selection
-            match literalUsages.TryGetValue field with
-            | true, usages when usages |> Array.forall (defaultValuesAreCoercible state variables) -> Success
+            match usedVariables.TryGetValue field with
+            | true, used when used |> usesNoneOf invalidVariables -> Success
             | _ ->
-                let result = checkInputValue state variables selection
+                let result = checkInputValue state invalidVariables selection
                 if result.IsSuccess then
-                    match tryGetLiteralUsages state selection with
-                    | ValueSome usages -> literalUsages[field] <- usages
-                    | ValueNone -> ()
+                    usedVariables[field] <- variablesUsedBy state selection
                 result
+        // Without fragments a field is of one definition only, so nothing has to be remembered for the others
+        let checkField = if ctx.InlinableFragments.Count = 0 then checkInputValue state else checkField
         ctx.Definitions
         |> ValidationResult.collect (fun def ->
-            let struct (variables, selectionSet) =
+            let struct (variableDefinitions, selectionSet) =
                 match def with
-                | OperationDefinitionInfo odef -> struct (variablesWithDefaults odef.Definition.VariableDefinitions, odef.SelectionSet)
-                | FragmentDefinitionInfo fdef -> struct (noVariables, fdef.SelectionSet)
+                | OperationDefinitionInfo odef -> struct (odef.Definition.VariableDefinitions, odef.SelectionSet)
+                | FragmentDefinitionInfo fdef -> struct ([], fdef.SelectionSet)
             // The variables, and so the outcome of the check, are those of one definition
+            let check = checkOncePerField ctx (checkField (invalidVariablesOf state variableDefinitions))
             selectionSet
-            |> ValidationResult.collect (checkOncePerField (checkField variables))
+            |> ValidationResult.collect (fun selection ->
+                // A field without arguments has no values to check, so it is not remembered either
+                if selection.Field.Arguments.IsEmpty then Success else check selection
+            )
         )
 
     let rec private getDistinctDirectiveNamesInSelection (path : FieldPath) (selection : Selection) : (FieldPath * Set<string>) list =
@@ -2521,22 +2578,13 @@ module Ast =
                     | _ -> Success)
             | _ -> Success)
 
-    /// Whether the value holds a variable, walked without recursion
-    let private holdsVariable (value : InputValue) =
-        let pending = Stack<InputValue> ()
-        pending.Push value
-        let mutable found = false
-        while not found && pending.Count > 0 do
-            match pending.Pop () with
-            | VariableName _ -> found <- true
-            | ObjectValue fields ->
-                for KeyValue (_, field) in fields do
-                    pending.Push field
-            | ListValue items ->
-                for item in items do
-                    pending.Push item
-            | _ -> ()
-        found
+    /// Whether the value holds a variable. The document limits bound the nesting of default values too, so it is safe to recurse
+    let rec private holdsVariable (value : InputValue) =
+        match value with
+        | VariableName _ -> true
+        | ObjectValue fields -> fields |> Map.exists (fun _ field -> holdsVariable field)
+        | ListValue items -> items |> List.exists holdsVariable
+        | _ -> false
 
     /// <summary>
     /// Reports the variables whose default value uses a variable.
@@ -2664,9 +2712,7 @@ module Ast =
                 | FragmentSpread spread -> spreads.Add spread.Name
             while pendingValues.Count > 0 do
                 match pendingValues.Pop () with
-                | ObjectValue fields ->
-                    for KeyValue (_, value) in fields do
-                        addValue value
+                | ObjectValue fields -> fields |> Map.iter (fun _ value -> addValue value)
                 | ListValue values ->
                     for value in values do
                         addValue value
@@ -2702,6 +2748,7 @@ module Ast =
         let unused = HashSet<string> (StringComparer.Ordinal)
         for definition in variableDefinitions do
             unused.Add definition.VariableName |> ignore
+        let mutable slots = unused.Count
         let struct (used, spreads) = getOwnVariableUsages [] selectionSet
         removeUsed unused used
         let followedFragments = HashSet<string> (StringComparer.Ordinal)
@@ -2711,6 +2758,12 @@ module Ast =
             if followedFragments.Add name then
                 match fragmentUsages name with
                 | ValueSome (struct (fragmentUsed, fragmentSpreads)) ->
+                    // A name that is removed leaves its slot in the set, and enumerating the set passes the empty slots as well: those
+                    // of all the variables that the operation uses itself, for every fragment. The set is therefore compacted once
+                    // most of its slots are empty, which takes less time in total than removing the names did
+                    if unused.Count < slots / 2 then
+                        unused.TrimExcess ()
+                        slots <- unused.Count
                     removeUsed unused fragmentUsed
                     for spread in fragmentSpreads do
                         pendingFragments.Push spread
@@ -2889,47 +2942,44 @@ module Ast =
         |> List.exists (fun argument -> argument.Name = "if" && argument.Value = BooleanValue false)
 
     /// <summary>
-    /// The <c>@defer</c> and <c>@stream</c> directives used in the selection set, each with the (reversed) path of the
-    /// selection carrying it; fragment spreads are followed only when asked to, so a fragment definition validated on
-    /// its own is not counted twice.
+    /// Adds the <c>@defer</c> and <c>@stream</c> directives used in the selection set to the usages, each with the (reversed)
+    /// path of the selection carrying it; fragment spreads are followed only when asked to, so a fragment definition
+    /// validated on its own is not counted twice.
     /// </summary>
-    let rec private incrementalDirectiveUsages
-        (fragments : Dictionary<string, FragmentDefinition>)
+    let rec private addIncrementalDirectiveUsages
+        (usages : ResizeArray<struct (FieldPath * Directive)>)
+        (fragments : IReadOnlyDictionary<string, FragmentDefinition>)
         (followSpreads : bool)
         (visitedFragments : string list)
         (path : FieldPath)
         (selectionSet : Selection list)
-        : (FieldPath * Directive) list =
-        let usagesOf (directives : Directive list) (path : FieldPath) =
-            directives
-            |> List.filter isIncrementalDirective
-            |> List.map (fun directive -> path, directive)
-        selectionSet
-        |> List.collect (function
-            | Field field ->
-                let fieldPath = box field.AliasOrName :: path
-                usagesOf field.Directives fieldPath
-                @ incrementalDirectiveUsages fragments followSpreads visitedFragments fieldPath field.SelectionSet
+        : unit =
+        for selection in selectionSet do
+            // The path is needed for the directives of a field and for the selections under it only, and most fields have neither
+            let selectionPath =
+                match selection with
+                | Field field when not (field.Directives.IsEmpty && field.SelectionSet.IsEmpty) -> box field.AliasOrName :: path
+                | _ -> path
+            for directive in selection.Directives do
+                if isIncrementalDirective directive then
+                    usages.Add (struct (selectionPath, directive))
+            match selection with
+            | Field field -> addIncrementalDirectiveUsages usages fragments followSpreads visitedFragments selectionPath field.SelectionSet
             | InlineFragment fragment ->
-                usagesOf fragment.Directives path
-                @ incrementalDirectiveUsages fragments followSpreads visitedFragments path fragment.SelectionSet
-            | FragmentSpread spread ->
-                let own = usagesOf spread.Directives path
-                if followSpreads && not (visitedFragments |> List.contains spread.Name) then
-                    match fragments.TryGetValue spread.Name with
-                    | true, fragment ->
-                        own
-                        @ incrementalDirectiveUsages fragments followSpreads (spread.Name :: visitedFragments) path fragment.SelectionSet
-                    | false, _ -> own
-                else
-                    own)
+                addIncrementalDirectiveUsages usages fragments followSpreads visitedFragments path fragment.SelectionSet
+            | FragmentSpread spread when followSpreads && not (visitedFragments |> List.contains spread.Name) ->
+                match fragments.TryGetValue spread.Name with
+                | true, fragment ->
+                    addIncrementalDirectiveUsages usages fragments followSpreads (spread.Name :: visitedFragments) path fragment.SelectionSet
+                | false, _ -> ()
+            | FragmentSpread _ -> ()
 
     /// <summary>
     /// The <c>@defer</c> and <c>@stream</c> directives applied to the root fields of the selection set, through the
     /// fragments spread at its root, and to the fragments at its root themselves, which have an empty path.
     /// </summary>
     let rec private rootIncrementalDirectiveUsages
-        (fragments : Dictionary<string, FragmentDefinition>)
+        (fragments : IReadOnlyDictionary<string, FragmentDefinition>)
         (visitedFragments : string list)
         (selectionSet : Selection list)
         : seq<struct (FieldPath * Directive)> =
@@ -2965,7 +3015,7 @@ module Ast =
             | TypeKind.LIST -> true
             | TypeKind.NON_NULL -> typeRef.OfType |> ValueOption.exists isList
             | _ -> false
-        onAllSelections ctx (fun selection ->
+        onEverySelection ctx (fun selection ->
             if selection.Field.Directives |> List.exists (fun directive -> directive.Name = "stream") then
                 match selection.FieldType with
                 | ValueSome fieldType when isList fieldType -> Success
@@ -2982,16 +3032,14 @@ module Ast =
     /// (<see href="https://github.com/graphql/graphql-spec/pull/1110">Defer And Stream Directives Are Used On Valid Operations</see>).
     /// </summary>
     let internal validateDeferStreamDirectivesOnValidOperations (ctx : ValidationContext) =
-        let fragments =
-            getFragmentDefinitions ctx.Document
-            |> getInlinableFragmentDefinitions
-            |> getFragmentsByName
         ctx.Document.Definitions
         |> ValidationResult.collect (function
             | OperationDefinition def when def.OperationType = Subscription ->
-                incrementalDirectiveUsages fragments true [] [] def.SelectionSet
-                |> List.filter (fun (_, directive) -> not (isDisabledIncrementalDirective directive))
-                |> ValidationResult.collect (fun (path, directive) ->
+                let usages = ResizeArray<struct (FieldPath * Directive)> ()
+                addIncrementalDirectiveUsages usages ctx.InlinableFragments true [] [] def.SelectionSet
+                usages
+                |> Seq.filter (fun struct (_, directive) -> not (isDisabledIncrementalDirective directive))
+                |> ValidationResult.collect (fun struct (path, directive) ->
                     AstError.AsResult (
                         $"Directive '%s{directive.Name}' is not allowed in a subscription operation. Disable it with `if: false` instead.",
                         path
@@ -3005,10 +3053,6 @@ module Ast =
     /// (<see href="https://github.com/graphql/graphql-spec/pull/1110">Defer And Stream Directives Are Used On Valid Root Field</see>).
     /// </summary>
     let internal validateDeferStreamDirectivesOnRootFields (ctx : ValidationContext) =
-        let fragments =
-            getFragmentDefinitions ctx.Document
-            |> getInlinableFragmentDefinitions
-            |> getFragmentsByName
         let mutationTypeName =
             ctx.Schema.MutationType
             |> ValueOption.map _.Name
@@ -3016,7 +3060,7 @@ module Ast =
         ctx.Document.Definitions
         |> ValidationResult.collect (function
             | OperationDefinition def when def.OperationType = Mutation ->
-                rootIncrementalDirectiveUsages fragments [] def.SelectionSet
+                rootIncrementalDirectiveUsages ctx.InlinableFragments [] def.SelectionSet
                 |> Seq.filter (fun struct (_, directive) -> not (isDisabledIncrementalDirective directive))
                 |> ValidationResult.collect (fun struct (path, directive) ->
                     match path with
@@ -3039,19 +3083,17 @@ module Ast =
     /// (<see href="https://github.com/graphql/graphql-spec/pull/1110">Defer And Stream Directive Labels Are Unique</see>).
     /// </summary>
     let internal validateDeferStreamDirectiveLabels (ctx : ValidationContext) =
-        let fragments =
-            getFragmentDefinitions ctx.Document
-            |> getInlinableFragmentDefinitions
-            |> getFragmentsByName
         let labelOf (directive : Directive) =
             directive.Arguments
             |> List.vtryFind (fun argument -> argument.Name = "label")
             |> ValueOption.map _.Value
         // A variable label is rejected wherever it is written, a fragment definition included
         let literalErrors =
-            ctx.Document.Definitions
-            |> List.collect (fun def -> incrementalDirectiveUsages fragments false [] [] def.SelectionSet)
-            |> ValidationResult.collect (fun (path, directive) ->
+            let usages = ResizeArray<struct (FieldPath * Directive)> ()
+            for def in ctx.Document.Definitions do
+                addIncrementalDirectiveUsages usages ctx.InlinableFragments false [] [] def.SelectionSet
+            usages
+            |> ValidationResult.collect (fun struct (path, directive) ->
                 match labelOf directive with
                 | ValueSome (VariableName _) ->
                     AstError.AsResult ($"Argument 'label' of directive '%s{directive.Name}' must be a string literal, not a variable.", path)
@@ -3062,8 +3104,10 @@ module Ast =
             |> ValidationResult.collect (function
                 | OperationDefinition def ->
                     let seenLabels = HashSet<string> ()
-                    incrementalDirectiveUsages fragments true [] [] def.SelectionSet
-                    |> ValidationResult.collect (fun (path, directive) ->
+                    let usages = ResizeArray<struct (FieldPath * Directive)> ()
+                    addIncrementalDirectiveUsages usages ctx.InlinableFragments true [] [] def.SelectionSet
+                    usages
+                    |> ValidationResult.collect (fun struct (path, directive) ->
                         match labelOf directive with
                         | ValueSome (StringValue label) when not (seenLabels.Add label) ->
                             AstError.AsResult (
@@ -3074,15 +3118,17 @@ module Ast =
                 | _ -> Success)
         literalErrors @@ uniquenessErrors
 
-    /// The rules, in the order they run; the field selection merging rule stops once it has found more than
-    /// <c>maxErrors</c>, and every rule stops collecting errors once it has found more than <see cref="ErrorLimit"/> allows.
-    let private allValidations (maxErrors : int) = [
+    /// <summary>
+    /// The rules, in the order they run. Each of them stops collecting errors once it has found more than
+    /// <see cref="ErrorLimit"/> allows, the field selection merging rule included, which counts its errors itself.
+    /// </summary>
+    let private allValidations = [
         validateFragmentsMustNotFormCycles
         validateOperationNameUniqueness
         validateLoneAnonymousOperation
         validateSubscriptionSingleRootField
         validateSelectionFieldTypes
-        validateFieldSelectionMergingWithin maxErrors
+        (fun ctx -> validateFieldSelectionMergingWithin (ErrorLimit.current ()) ctx)
         validateLeafFieldSelections
         validateArgumentNames
         validateArgumentUniqueness
@@ -3129,29 +3175,17 @@ module Ast =
         | Success ->
             let schemaInfo = SchemaInfo.FromIntrospectionSchema (schema)
             let context = getValidationContext schemaInfo ast
-            // A rule stops collecting errors once it has found more than are reported, so that it does not build
-            // the thousands of errors that a small document can cause, as in a field with many unknown arguments
-            // selected by many fragment spreads
+            // Both a rule and the collection of the errors of all the rules stop once more errors are found than are reported, so
+            // that the thousands of errors that a small document can cause are not built, as in a field with many unknown
+            // arguments selected by many fragment spreads
             use _ = ErrorLimit.within maxErrors
-            let errors = ResizeArray<GQLProblemDetails> ()
-            let mutable failed = false
-            let mutable validations = allValidations maxErrors
-            while not validations.IsEmpty && errors.Count <= maxErrors do
-                match validations.Head context with
-                | Success -> ()
-                | ValidationError validationErrors ->
-                    failed <- true
-                    errors.AddRange validationErrors
-                validations <- validations.Tail
-            if not failed then
-                Success
-            elif errors.Count > maxErrors then
+            match allValidations |> ValidationResult.collect (fun validate -> validate context) with
+            | ValidationError errors when errors.Length > maxErrors ->
                 ValidationError [
-                    yield! Seq.take maxErrors errors
+                    yield! List.take maxErrors errors
                     AstError.Create "Too many validation errors, error limit reached. Validation aborted."
                 ]
-            else
-                ValidationError (List.ofSeq errors)
+            | result -> result
 
     /// Run all available Ast validations against the given Document and IntrospectionSchema
     let validateDocument (schema : IntrospectionSchema) (ast : Document) =

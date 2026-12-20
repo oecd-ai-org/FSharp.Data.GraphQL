@@ -106,7 +106,14 @@
     <Compile Include="AspNetCore/SubscriptionWorkerTests.fs" />
     <Compile Include="AspNetCore/WebSocketConnectionTests.fs" />
     <Compile Include="TaskSeqFieldTests.fs" />
-    <Compile Include="ValidationDoSTests.fs" />
+    <Compile Include="ValidationDoSTests\Common.fs" />
+    <Compile Include="ValidationDoSTests\FragmentCycleTests.fs" />
+    <Compile Include="ValidationDoSTests\DocumentSizeTests.fs" />
+    <Compile Include="ValidationDoSTests\ErrorLimitTests.fs" />
+    <Compile Include="ValidationDoSTests\SharedFieldTests.fs" />
+    <Compile Include="ValidationDoSTests\FieldMergingTests.fs" />
+    <Compile Include="ValidationDoSTests\InputValueTests.fs" />
+    <Compile Include="ValidationDoSTests\OperationTests.fs" />
     <Compile Include="ParserLimitsTests.fs" />
     <Compile Include="PlanningDoSTests.fs" />
     <Compile Include="AssemblyInfo.fs" />

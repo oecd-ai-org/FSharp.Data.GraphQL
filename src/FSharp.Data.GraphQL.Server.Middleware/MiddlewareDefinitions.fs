@@ -45,9 +45,17 @@ type internal QueryWeightMiddleware (threshold : float, reportToMetadata : bool)
             let measures = Dictionary<ExecutionInfoKind, struct (float * float voption)> (HashIdentity.Reference)
             // A peak that is not a number is over the threshold too, as it is not within it
             let isWithinThreshold = ValueOption.forall (fun peak -> peak <= threshold)
-            let rec measureFields (stopOverThreshold : bool) (fields : ExecutionInfo list) : struct (float * float voption) =
-                let mutable total = 0.0
-                let mutable peak = ValueNone
+            let emptyMeasure : struct (float * float voption) = struct (0.0, ValueNone)
+            // Adds the fields to the sum and the peak of the fields before them, so that the fields of every possible type of an
+            // abstract field are measured one type after another, without a list of all of them
+            let rec measureFields
+                (stopOverThreshold : bool)
+                (struct (total, peak) : struct (float * float voption))
+                (fields : ExecutionInfo list)
+                : struct (float * float voption)
+                =
+                let mutable total = total
+                let mutable peak = peak
                 let mutable remaining = fields
                 while not remaining.IsEmpty && (not stopOverThreshold || isWithinThreshold peak) do
                     let struct (fieldTotal, fieldPeak) = measureField remaining.Head
@@ -79,10 +87,12 @@ type internal QueryWeightMiddleware (threshold : float, reportToMetadata : bool)
                 | false, _ ->
                     let measure =
                         match kind with
-                        | ResolveValue -> struct (0.0, ValueNone)
+                        | ResolveValue -> emptyMeasure
                         | SelectFields fields
-                        | ResolveDeferredFragment (_, _, _, fields) -> measureFields false fields
-                        | ResolveAbstraction typeFields -> typeFields |> Map.toList |> List.collect snd |> measureFields false
+                        | ResolveDeferredFragment (_, _, _, fields) -> measureFields false emptyMeasure fields
+                        | ResolveAbstraction typeFields ->
+                            (emptyMeasure, typeFields)
+                            ||> Map.fold (fun measure _ fields -> measureFields false measure fields)
                         | ResolveCollection item
                         | ResolveDeferred item
                         | ResolveStreamed (item, _)
@@ -134,22 +144,22 @@ type internal QueryWeightMiddleware (threshold : float, reportToMetadata : bool)
                     | ResolveCollection item -> exceedingWeight enclose sum [ item ]
                     | SelectFields fields
                     | ResolveDeferredFragment (_, _, _, fields) -> exceedingWeight below 0.0 fields
-                    | ResolveAbstraction typeFields -> exceedingWeight below 0.0 (typeFields |> Map.toList |> List.collect snd)
+                    | ResolveAbstraction typeFields -> exceedingWeight below 0.0 (typeFields.Values |> List.concat)
                     | ResolveDeferred item
                     | ResolveStreamed (item, _)
                     | ResolveLive item -> exceedingWeight below 0.0 [ item ]
-            let struct (total, peak) = measureFields true fields
+            let struct (total, peak) = measureFields true emptyMeasure fields
             if isWithinThreshold peak then
-                (true, total)
+                struct (true, total)
             else
-                (false, exceedingWeight id 0.0 fields)
+                struct (false, exceedingWeight id 0.0 fields)
         let error (ctx : ExecutionContext) =
             GQLExecutionResult.ErrorAsync (
                 ctx.ExecutionPlan.DocumentId,
                 "Query complexity exceeds maximum threshold. Please reduce query complexity and try again.",
                 ctx.Metadata
             )
-        let (pass, totalWeight) = measureThreshold threshold ctx.ExecutionPlan.Fields
+        let struct (pass, totalWeight) = measureThreshold threshold ctx.ExecutionPlan.Fields
         let ctx =
             match reportToMetadata with
             | true -> {
@@ -175,7 +185,8 @@ type internal QueryWeightMiddleware (threshold : float, reportToMetadata : bool)
 [<Sealed; AllowNullLiteral>]
 type internal SelectionPath private (parent : SelectionPath, name : string) =
     let mutable children : Dictionary<string, SelectionPath> = null
-    let mutable walkedPlans : HashSet<ExecutionInfoKind> = null
+    let mutable firstPlan : ExecutionInfoKind voption = ValueNone
+    let mutable laterPlans : HashSet<ExecutionInfoKind> = null
 
     /// The path of the root of an operation, which no field has
     static member Root () = SelectionPath (null, null)
@@ -203,14 +214,17 @@ type internal SelectionPath private (parent : SelectionPath, name : string) =
 
     /// Whether the plan is walked under this path for the first time
     member _.FirstWalkOf (kind : ExecutionInfoKind) =
-        let walkedPlans =
-            match walkedPlans with
-            | null ->
-                let created = HashSet<ExecutionInfoKind> (HashIdentity.Reference)
-                walkedPlans <- created
-                created
-            | walkedPlans -> walkedPlans
-        walkedPlans.Add kind
+        match firstPlan with
+        | ValueNone ->
+            firstPlan <- ValueSome kind
+            true
+        | ValueSome first when obj.ReferenceEquals (first, kind) -> false
+        | ValueSome _ ->
+            // Most paths are walked with a single plan, so the set is created only for a path with a second one
+            match laterPlans with
+            | null -> laterPlans <- HashSet<ExecutionInfoKind> (HashIdentity.Reference)
+            | _ -> ()
+            laterPlans.Add kind
 
     /// The response names of the fields of the path from the root of the operation
     member this.ToList () : obj list =
@@ -244,39 +258,35 @@ type internal ObjectListFilterMiddleware<'ObjectType, 'ListType> (reportToMetada
         (ctx : ExecutionContext)
         (next : ExecutionContext -> AsyncVal<GQLExecutionResult>)
         =
-        // Whether the field of the object type has the filter argument that the middleware defines, and not an argument
-        // that is named alike and has nothing to do with the middleware. The arguments are those the executor takes, as
-        // the definition of a field in a plan may be that of the type before the middleware added the argument to it.
-        let hasFilterArgument (owner : string) (field : ExecutionInfo) =
+        // The type of the filter argument of a field of the object type, if the values of the argument are object list filters,
+        // as those of the argument that the middleware defines are, and not those of an argument that is named alike and has
+        // nothing to do with the middleware. The arguments are those the executor takes, as the definition of a field in a
+        // plan may be that of the type before the middleware added the argument to it.
+        let tryFindFilterType (owner : string) (field : ExecutionInfo) =
             ctx.FieldExecuteMap.GetArgs (owner, field.Definition.Name)
             |> ValueOption.ofObj
             // The fields of a subscription are not in the map: the executor takes their arguments from the definition
             |> ValueOption.defaultValue field.Definition.Args
-            |> Array.exists (fun arg ->
-                String.Equals (arg.Name, "filter", StringComparison.Ordinal)
-                && (match arg.TypeDef :> TypeDef with
-                    | Nullable (:? InputCustomDefinition<ObjectListFilter>)
-                    | :? InputCustomDefinition<ObjectListFilter> -> true
-                    | _ -> false)
+            |> Array.vtryFind (fun arg -> String.Equals (arg.Name, "filter", StringComparison.Ordinal))
+            |> ValueOption.bind (fun arg ->
+                match arg.TypeDef :> TypeDef with
+                | Nullable (:? InputCustomDefinition<ObjectListFilter> as filterType)
+                | (:? InputCustomDefinition<ObjectListFilter> as filterType) -> ValueSome filterType
+                | _ -> ValueNone
             )
-        // The filters of the filter argument of a list field
-        let fieldFilters (field : ExecutionInfo) =
-            let filterResults =
+        // The filter that the filter argument of a list field holds, coerced by the type of the argument, as the executor does
+        let fieldFilter (filterType : InputCustomDefinition<ObjectListFilter>) (field : ExecutionInfo) =
+            match
                 field.Ast.Arguments
-                |> Seq.map (fun x ->
-                    match x.Name, x.Value with
-                    // A variable that the request omits or sets to null holds null, which is no filter
-                    | "filter", (VariableName variableName) ->
-                        Ok (ctx.Variables[variableName] |> ValueOption.ofObj |> ValueOption.map (fun filter -> filter :?> ObjectListFilter))
-                    | "filter", inlineConstant ->
-                        ObjectListFilterType.CoerceInput inputContext (InlineConstant inlineConstant) ctx.Variables
-                        |> Result.map ValueOption.ofObj
-                    | _ -> Ok ValueNone
-                )
-                |> Seq.toList
-            filterResults
-            |> splitSeqErrorsList
-            |> Result.map (Seq.vchoose id >> Seq.toList)
+                |> List.vtryFind (fun argument -> String.Equals (argument.Name, "filter", StringComparison.Ordinal))
+            with
+            | ValueNone -> Ok ValueNone
+            // A variable that the request omits or sets to null holds null, which is no filter
+            | ValueSome { Value = VariableName variableName } ->
+                Ok (ctx.Variables[variableName] |> ValueOption.ofObj |> ValueOption.map (fun filter -> filter :?> ObjectListFilter))
+            | ValueSome argument ->
+                filterType.CoerceInput inputContext (InlineConstant argument.Value) ctx.Variables
+                |> Result.map ValueOption.ofObj
         // The filters of the list fields of the operation by path; the filters of the fields of a list field's items are
         // not collected.
         //
@@ -310,29 +320,26 @@ type internal ObjectListFilterMiddleware<'ObjectType, 'ListType> (reportToMetada
                     | _ -> ""
                 collectFilters path owner fields
             | ResolveAbstraction typeFields ->
-                let mutable errors = ValueNone
-                for KeyValue (typeName, fields) in typeFields do
-                    if errors.IsNone then
-                        match collectFilters path typeName fields with
-                        | Error errs -> errors <- ValueSome errs
-                        | Ok () -> ()
-                match errors with
-                | ValueSome errs -> Error errs
-                | ValueNone -> Ok ()
+                (Ok (), typeFields)
+                ||> Map.fold (fun result typeName fields -> result |> Result.bind (fun () -> collectFilters path typeName fields))
             | _ -> Ok ()
         and collectFieldFilters (parent : SelectionPath) (owner : string) (field : ExecutionInfo) =
             // A deferred fragment is no field of the document: only the other plans have an AST to take a name from
             match field.Kind with
+            // A leaf filters nothing. The plan of an abstract type holds it as an abstraction without types
+            | ResolveValue -> Ok ()
+            | ResolveAbstraction typeFields when typeFields.IsEmpty -> Ok ()
             | SelectFields _
             | ResolveAbstraction _ ->
                 let path = parent.Child field.Ast.AliasOrName
                 if path.FirstWalkOf field.Kind then collectSelectedFilters path field else Ok ()
-            | ResolveCollection item when hasFilterArgument owner item ->
-                let path = parent.Child field.Ast.AliasOrName
-                fieldFilters item
-                |> Result.map (List.iter (fun filter -> filters.TryAdd (path, filter) |> ignore))
-            // The list fields without the filter argument of the middleware are not filtered
-            | ResolveCollection _ -> Ok ()
+            | ResolveCollection item ->
+                match tryFindFilterType owner item with
+                | ValueSome filterType ->
+                    fieldFilter filterType item
+                    |> Result.map (ValueOption.iter (fun filter -> filters.TryAdd (parent.Child field.Ast.AliasOrName, filter) |> ignore))
+                // The list fields without a filter argument that holds object list filters are not filtered
+                | ValueNone -> Ok ()
             // The fields of a deferred fragment belong to the object that contains the fragment
             | ResolveDeferredFragment (_, _, _, fragmentFields) ->
                 if parent.FirstWalkOf field.Kind then collectFilters parent owner fragmentFields else Ok ()
@@ -340,7 +347,6 @@ type internal ObjectListFilterMiddleware<'ObjectType, 'ListType> (reportToMetada
             | ResolveDeferred plan
             | ResolveStreamed (plan, _)
             | ResolveLive plan -> collectFieldFilters parent owner plan
-            | ResolveValue -> Ok ()
         let filtersByPath () =
             let builder = ImmutableDictionary.CreateBuilder<obj list, ObjectListFilter> ()
             for KeyValue (path, filter) in filters do

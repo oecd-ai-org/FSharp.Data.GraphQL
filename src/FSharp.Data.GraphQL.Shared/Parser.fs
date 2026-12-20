@@ -40,7 +40,7 @@ module internal Internal =
         <?> "Ignored"
 
     // ignore zero or more whitespaces
-    let whitespaces = many ignored |>> ignore
+    let whitespaces = skipMany ignored
 
 
     // lexical token are indivisible terminal symbols
@@ -55,7 +55,6 @@ module internal Internal =
         function
         | Some lst -> lst
         | None -> []
-    let charsToString = Array.ofList >> String
 
     // parse one items between two char punctuators
     let betweenChars left right p =
@@ -123,19 +122,18 @@ module internal Internal =
     // Integer Part
     //   (NegativeSign opt) 0
     //   (NegativeSign opt) NonZeroDigit (Digit list opt)
+    // The parsers of the parts of a number skip them, and the text of the number is taken from the document once as a whole
     let integerPart =
-        let negativeSign = pchar '-'
         let nonZeroDigit = anyOf [| '1'; '2'; '3'; '4'; '5'; '6'; '7'; '8'; '9' |]
-        let unsignedInteger = pstring "0" <|> many1Chars2 nonZeroDigit digit
-        // The sign of zero is kept as well: zero is also the integer part of a float such as -0.5
-        pipe2 (opt negativeSign) unsignedInteger (fun sign digits -> if sign.IsSome then "-" + digits else digits)
+        optional (skipChar '-')
+        >>. (skipChar '0' <|> (nonZeroDigit >>. skipMany digit))
 
 
     // 2.9.1 IntValue
     //   IntegerPart
     let integerValue =
         // A conversion that throws would escape tryParse as an unhandled exception
-        integerPart
+        skipped integerPart
         >>= fun text ->
             match Int64.TryParse (text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture) with
             | true, value -> preturn value
@@ -148,24 +146,20 @@ module internal Internal =
     //    IntegerPart ExponentPart
     let floatValue =
         let exponentPart =
-            let sign = pchar '+' <|> pchar '-'
-            let exponentIndicator = pchar 'e' <|> pchar 'E'
+            let sign = skipChar '+' <|> skipChar '-'
+            let exponentIndicator = skipChar 'e' <|> skipChar 'E'
+            exponentIndicator >>. optional sign >>. skipMany1 digit
 
-            pipe3 exponentIndicator (opt sign) (many1 digit) (fun exp sign digits ->
-                charsToString (
-                    match sign with
-                    | Some sign -> exp :: sign :: digits
-                    | None -> exp :: digits
-                ))
+        let fractionPart = skipChar '.' >>. skipMany1 digit
 
-        let fractionPart =
-            pchar '.' .>>. (many1 digit)
-            |>> (fun (dot, digits) -> charsToString (dot :: digits))
-
-        let fractionAndExponent =
-            pipe2 fractionPart (opt exponentPart) (fun fraction exponent -> fraction + Option.defaultValue "" exponent)
-
-        pipe2 integerPart (fractionAndExponent <|> exponentPart) (+) |>> float
+        // Only the text of an integer may be given back to the next parser.
+        // A float out of the range must fail here, otherwise its integer part is parsed and the error hides the reason.
+        attempt (skipped (integerPart >>. ((fractionPart >>. optional exponentPart) <|> exponentPart)))
+        >>= fun text ->
+            // .NET Framework refuses a float out of the range, the later versions of .NET return infinity for it
+            match Double.TryParse (text, NumberStyles.Float, CultureInfo.InvariantCulture) with
+            | true, value when not (Double.IsInfinity value) -> preturn value
+            | _ -> fail $"The float %s{text} is out of the range of 64-bit floating-point numbers."
 
     // 2.9.5 Null Value
     let nullValue = stoken "null" >>% NullValue
@@ -187,10 +181,14 @@ module internal Internal =
     let inputObject =
         betweenCharsMany '{' '}' (pairBetween ':' name inputValue <?> "ObjectField")
         >>= fun fields ->
-            let names = HashSet<string> (StringComparer.Ordinal)
-            match fields |> List.tryFind (fun (name, _) -> not (names.Add name)) with
-            | Some (name, _) -> fail $"There can be only one input field named '%s{name}'."
-            | None -> preturn (Map.ofList fields)
+            let map = Map.ofList fields
+            // The map has one entry for each name, so it has fewer of them than the list only when a name is given twice
+            if map.Count = fields.Length then
+                preturn map
+            else
+                let names = HashSet<string> (StringComparer.Ordinal)
+                let name, _ = fields |> List.find (fun (name, _) -> not (names.Add name))
+                fail $"There can be only one input field named '%s{name}'."
 
     // 2.9.7 List Value
     let listValue = betweenCharsMany '[' ']' (token_ws inputValue <?> "Value")
@@ -202,7 +200,7 @@ module internal Internal =
     inputValueRef.Value <-
         choice [
             variable |>> VariableName <?> "Variable"
-            (attempt floatValue) |>> FloatValue <?> "Float"
+            floatValue |>> FloatValue <?> "Float"
             integerValue |>> IntValue <?> "Integer"
             stringValue |>> StringValue <?> "String"
             (attempt booleanValue) |>> BooleanValue <?> "Boolean"
@@ -245,10 +243,8 @@ module internal Internal =
     // Parses the type once and then looks for '!': trying a non-null type first and backtracking to a nullable one
     // parsed every nested list type twice, which took exponential time in the nesting depth
     inputTypeRef.Value <-
-        pipe2 (listType <|> namedType) (opt (pchar '!')) (fun inputType nonNull ->
-            match nonNull with
-            | Some _ -> NonNullType inputType
-            | None -> inputType
+        pipe2 (listType <|> namedType) ((skipChar '!' >>% true) <|>% false) (fun inputType isNonNull ->
+            if isNonNull then NonNullType inputType else inputType
         )
 
 
