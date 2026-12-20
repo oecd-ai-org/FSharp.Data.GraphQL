@@ -887,10 +887,11 @@ and executeObjectFields
 
     // The fields are the same list for every object of a response that has this selection set, so it is not copied here
     let! res =
-        fields
-        |> Seq.filter (fun field -> not field.Kind.IsResolveDeferredFragment)
-        |> Seq.map executeField
-        |> Seq.toArray
+        [|
+            for field in fields do
+                if not field.Kind.IsResolveDeferredFragment then
+                    executeField field
+        |]
         |> collectFields Parallel
     match res with
     | Error errs -> return Error errs

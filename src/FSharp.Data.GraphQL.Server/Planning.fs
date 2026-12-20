@@ -7,6 +7,7 @@ open System
 open System.Collections.Generic
 open System.Collections.Immutable
 open System.Diagnostics
+open System.Linq
 open FsToolkit.ErrorHandling
 
 open FSharp.Data.GraphQL.Ast
@@ -51,29 +52,42 @@ let TypeNameMetaFieldDef : FieldDef<obj> =
         typedef = StringType,
         resolve = fun ctx (_:obj) -> ctx.ParentType.Name)
 
-/// The fields of the object types by name, kept while an operation is planned: a type makes a new map every time it is asked for them
-type private FieldDefs = Dictionary<ObjectDef, Map<string, FieldDef>>
-
-let private tryFindDef (schema: ISchema) (fieldDefs : FieldDefs) (objdef: ObjectDef) (field: Field) : FieldDef voption =
+let private tryFindDef (schema: ISchema) (objdef: ObjectDef) (field: Field) : FieldDef voption =
         match field.Name with
         | "__schema" when Object.ReferenceEquals(schema.Query, objdef) -> ValueSome (upcast SchemaMetaFieldDef)
         | "__type" when Object.ReferenceEquals(schema.Query, objdef) -> ValueSome (upcast TypeMetaFieldDef)
         | "__typename" -> ValueSome (upcast TypeNameMetaFieldDef)
-        | fieldName ->
-            match fieldDefs.TryGetValue objdef with
-            | true, fields -> fields |> Map.vtryFind fieldName
-            | false, _ ->
-                let fields = objdef.Fields
-                fieldDefs.Add (objdef, fields)
-                fields |> Map.vtryFind fieldName
+        | fieldName -> objdef.Fields |> Map.vtryFind fieldName
 
-let private objectInfo (ctx: PlanningContext) (fieldDefs : FieldDefs) (parentDef: ObjectDef) field includer =
-    match tryFindDef ctx.Schema fieldDefs parentDef field with
+/// The plan of a field before its selection set is planned. The type is unwrapped here when it is nullable, as that of most
+/// fields is, which spares a copy of the plan made later only to unwrap it
+let private fieldInfo
+    (kind : ExecutionInfoKind)
+    (parentDef : OutputDef)
+    (returnDef : OutputDef)
+    (definition : FieldDef)
+    (field : Field)
+    (includer : Includer)
+    =
+    let unwrappedDef =
+        match returnDef with
+        | Nullable unwrappedDef -> ValueSome (unwrappedDef :?> OutputDef)
+        | _ -> ValueNone
+    {
+        Identifier = field.AliasOrName
+        Kind = kind
+        ParentDef = if unwrappedDef.IsSome then returnDef else parentDef
+        ReturnDef = unwrappedDef |> ValueOption.defaultValue returnDef
+        Definition = definition
+        Ast = field
+        Include = includer
+        IsNullable = unwrappedDef.IsSome
+    }
+
+let private objectInfo (ctx: PlanningContext) (parentDef: ObjectDef) field includer =
+    match tryFindDef ctx.Schema parentDef field with
     | ValueSome fdef ->
-        { Identifier = field.AliasOrName
-          Kind = ResolveValue
-          ParentDef = parentDef
-          ReturnDef =
+        let returnDef =
             match parentDef with
             | SubscriptionObject _ -> (fdef :?> SubscriptionFieldDef).OutputTypeDef
             | Object _ -> fdef.TypeDef
@@ -83,10 +97,7 @@ let private objectInfo (ctx: PlanningContext) (fieldDefs : FieldDefs) (parentDef
                     NotSupportedException
                         $"Object definition '%s{parentDef.Name}' is implemented by '%s{parentDef.GetType().FullName}', which is not supported by query planning"
                 )
-          Definition = fdef
-          Ast = field
-          Include = includer
-          IsNullable = false }
+        fieldInfo ResolveValue parentDef returnDef fdef field includer
     | ValueNone ->
         Debug.Fail "Must be prevented by validation"
         raise (MalformedGQLQueryException $"No field '%s{field.Name}' was defined in object definition '%s{parentDef.Name}'")
@@ -95,25 +106,9 @@ let private objectInfo (ctx: PlanningContext) (fieldDefs : FieldDefs) (parentDef
 let private noTypeFields = ResolveAbstraction Map.empty
 
 /// The plan of the field selected on a value of an abstract type, for the values of the object type, when that type has the field
-let private abstractionInfo
-    (ctx : PlanningContext)
-    (fieldDefs : FieldDefs)
-    (parentDef : OutputDef)
-    (objectDef : ObjectDef)
-    (field : Field)
-    (includer : Includer)
-    =
-    tryFindDef ctx.Schema fieldDefs objectDef field
-    |> ValueOption.map (fun definition ->
-        { Identifier = field.AliasOrName
-          ParentDef = parentDef
-          ReturnDef = definition.TypeDef
-          Definition = definition
-          Ast = field
-          Kind = noTypeFields
-          Include = includer
-          IsNullable = false }
-    )
+let private abstractionInfo (ctx : PlanningContext) (parentDef : OutputDef) (objectDef : ObjectDef) (field : Field) (includer : Includer) =
+    tryFindDef ctx.Schema objectDef field
+    |> ValueOption.map (fun definition -> fieldInfo noTypeFields parentDef definition.TypeDef definition field includer)
 
 /// <summary>
 /// The includer of a selection that neither has nor inherits a <c>@skip</c> or an <c>@include</c>, always the same instance, so
@@ -204,11 +199,13 @@ let private getStreamBufferMode (field : Field) =
 let private isLiveField (field : Field) =
     field.Directives |> List.exists (fun d -> d.Name = "live")
 
-let private (|Planned|Deferred|Streamed|Live|) field =
-    if isStreamedField field then Streamed (getStreamBufferMode field)
-    elif isDeferredField field then Deferred
-    elif isLiveField field then Live
-    else Planned
+/// The plan of the field, wrapped when a directive of the field asks to deliver it apart from its object
+let private withDelivery (plan : ExecutionInfo) =
+    let field = plan.Ast
+    if isStreamedField field then { plan with Kind = ResolveStreamed (plan, getStreamBufferMode field) }
+    elif isDeferredField field then { plan with Kind = ResolveDeferred plan }
+    elif isLiveField field then { plan with Kind = ResolveLive plan }
+    else plan
 
 /// Returns the name of the execution kind for exception messages, without printing the whole planned subtree
 let private kindName (kind : ExecutionInfoKind) =
@@ -297,6 +294,12 @@ let private referencePairComparer<'First, 'Second when 'First : not struct and '
         member _.GetHashCode key =
             let struct (first, second) = key
             HashCode.Combine (LanguagePrimitives.PhysicalHash first, LanguagePrimitives.PhysicalHash second) }
+
+/// Compares a fragment and the conditions that it is spread under, the same comparer for every selection set
+let private fragmentSpreadComparer = referencePairComparer<FragmentDefinition, Includer> ()
+
+/// Compares a fragment and the type that it selects on, the same comparer for every selection set
+let private fragmentTypeComparer = referencePairComparer<FragmentDefinition, OutputDef> ()
 
 /// Compares lists of execution kinds element by element, by reference
 let private kindListComparer =
@@ -444,17 +447,14 @@ type internal PlanMerger
                     | ResolveAbstraction _ ->
                         // Each plan is read once and its fields are collected by type, in the order of the plans: looking every
                         // type up in every plan again takes time proportional to the number of plans times the number of types
-                        let listsByType = Dictionary<string, ResizeArray<ExecutionInfo list>> (StringComparer.Ordinal)
-                        for kind in kinds do
-                            match kind with
-                            | ResolveAbstraction typeFields ->
-                                for KeyValue (typeName, fields) in typeFields do
-                                    match listsByType.TryGetValue typeName with
-                                    | true, lists -> lists.Add fields
-                                    | false, _ -> listsByType.Add (typeName, ResizeArray [ fields ])
-                            | other -> cannotMerge other
-                        listsByType
-                        |> Seq.map (fun (KeyValue (typeName, lists)) -> typeName, this.MergeLists (List.ofSeq lists))
+                        let typeFields =
+                            kinds
+                            |> Seq.collect (function
+                                | ResolveAbstraction typeFields -> typeFields
+                                | other -> cannotMerge other
+                            )
+                        typeFields.ToLookup (_.Key, _.Value, StringComparer.Ordinal)
+                        |> Seq.map (fun lists -> lists.Key, this.MergeLists (List.ofSeq lists))
                         |> Map.ofSeq
                         |> ResolveAbstraction
                     | ResolveDeferredFragment (label, fragmentId, enabled, _) ->
@@ -476,9 +476,11 @@ type internal PlanMerger
         match lists with
         | [] -> []
         | first :: later when areAllSame first later -> first
-        | _ ->
-            let merged = PlannedFields this
-            lists |> List.iter (List.iter merged.Merge)
+        | first :: _ ->
+            let merged = PlannedFields (this, first.Length)
+            for fields in lists do
+                for field in fields do
+                    merged.Merge field
             merged.ToList ()
 
 /// <summary>
@@ -488,11 +490,28 @@ type internal PlanMerger
 /// </summary>
 and [<Sealed>] private PlannedFields
     /// <param name="merger">Merges the plans of a field selected more than once.</param>
-    (merger : PlanMerger) =
-    let fields = ResizeArray<ExecutionInfo> ()
-    let positions = Dictionary<struct (string * Includer * Includer), int> (selectionKeyComparer)
-    // The later selections of the field at a position, merged into it all at once when the fields are listed
-    let laterSelections = Dictionary<int, ResizeArray<ExecutionInfo>> ()
+    /// <param name="expectedCount">The expected number of fields, which the collections have room for from the start.</param>
+    (merger : PlanMerger, expectedCount : int) =
+    let fields = ResizeArray<ExecutionInfo> (expectedCount)
+    let positions = Dictionary<struct (string * Includer * Includer), int> (expectedCount, selectionKeyComparer)
+    // The later selections of the field at a position, merged into it all at once when the fields are listed. Few selection
+    // sets have any, so the dictionary is made for the first one
+    let mutable laterSelections : Dictionary<int, ResizeArray<ExecutionInfo>> voption = ValueNone
+
+    let addLaterSelection (position : int) (field : ExecutionInfo) =
+        let selections =
+            match laterSelections with
+            | ValueSome selections -> selections
+            | ValueNone ->
+                let selections = Dictionary<int, ResizeArray<ExecutionInfo>> ()
+                laterSelections <- ValueSome selections
+                selections
+        match selections.TryGetValue position with
+        | true, later -> later.Add field
+        | false, _ ->
+            let later = ResizeArray<ExecutionInfo> ()
+            later.Add field
+            selections.Add (position, later)
 
     /// Whether the field is selected already, under the same conditions
     member _.Contains (field : ExecutionInfo) = positions.ContainsKey (selectionKey field)
@@ -502,21 +521,23 @@ and [<Sealed>] private PlannedFields
         merger.Budget.Take ()
         let key = selectionKey field
         match positions.TryGetValue key with
-        | true, position ->
-            match laterSelections.TryGetValue position with
-            | true, later -> later.Add field
-            | false, _ -> laterSelections.Add (position, ResizeArray [ field ])
+        // A selection with the same plan as the first one, as every selection of a leaf has, selects nothing more
+        | true, position when obj.ReferenceEquals (field.Kind, fields[position].Kind) -> ()
+        | true, position -> addLaterSelection position field
         | false, _ ->
             positions.Add (key, fields.Count)
             fields.Add field
 
     /// The fields in selection order
-    member _.ToList () = [
-        for position in 0 .. fields.Count - 1 do
-            match laterSelections.TryGetValue position with
-            | true, later -> merger.MergeFields (fields[position], later)
-            | false, _ -> fields[position]
-    ]
+    member _.ToList () : ExecutionInfo list =
+        match laterSelections with
+        | ValueNone -> List.ofSeq fields
+        | ValueSome laterSelections -> [
+            for position in 0 .. fields.Count - 1 do
+                match laterSelections.TryGetValue position with
+                | true, later -> merger.MergeFields (fields[position], later)
+                | false, _ -> fields[position]
+          ]
 
 /// <summary>
 /// The fields that are delivered together: those of an object itself, or those of one of its deferred fragments.
@@ -531,7 +552,7 @@ type private Delivery
     /// <param name="merger">Merges the plans of a field selected more than once.</param>
     /// <param name="previous">The delivery that this one follows, none for that of the object itself.</param>
     (merger : PlanMerger, previous : Delivery voption) =
-    let fields = PlannedFields merger
+    let fields = PlannedFields (merger, 0)
     let deferredFragments = ResizeArray<struct (ExecutionInfo * Delivery)> ()
     let inlinedFragments = HashSet<string> (StringComparer.Ordinal)
 
@@ -619,7 +640,7 @@ let internal applyVariables (variables : ImmutableDictionary<string, obj>) (fiel
 
     /// The fields that the conditions leave of an object without deferred fragments
     let selectFields (fields : ExecutionInfo list) =
-        let selected = PlannedFields merger
+        let selected = PlannedFields (merger, fields.Length)
         for field in fields do
             if holds field.Include then
                 selected.Merge (withoutCondition field)
@@ -860,9 +881,6 @@ type private PlanState
                 condition
         | _ -> alwaysIncluded
 
-    /// The fields of the object types that were asked for so far
-    member val FieldDefs = FieldDefs (HashIdentity.Reference)
-
     /// The plans of the selection sets of fields, as their execution kinds
     member val PlannedSelections = Dictionary<struct (Field * OutputDef), ExecutionInfoKind> (referencePairComparer ())
 
@@ -918,12 +936,10 @@ let rec private plan (state : PlanState) (info : ExecutionInfo) : ExecutionInfo 
     | SubscriptionObject _
     | Object _
     | Abstract _ -> { info with Kind = planFieldSelection state info }
-    | Nullable returnDef ->
-        let inner = plan state { info with ParentDef = info.ReturnDef; ReturnDef = downcast returnDef }
-        { inner with IsNullable = true }
+    | Nullable returnDef -> plan state { info with ParentDef = info.ReturnDef; ReturnDef = downcast returnDef; IsNullable = true }
     | List returnDef ->
         // We dont yet know the indices of our elements so we append a dummy value on
-        let inner = plan state { info with ParentDef = info.ReturnDef; ReturnDef = downcast returnDef; }
+        let inner = plan state { info with ParentDef = info.ReturnDef; ReturnDef = downcast returnDef; IsNullable = false }
         { info with Kind = ResolveCollection inner }
     | returnDef ->
         Debug.Fail "Must be prevented by validation"
@@ -931,15 +947,6 @@ let rec private plan (state : PlanState) (info : ExecutionInfo) : ExecutionInfo 
             NotSupportedException
                 $"Field '%s{info.Identifier}' returns the type definition '{returnDef}' implemented by '%s{returnDef.GetType().FullName}', which is not supported by query planning"
         )
-
-/// The plan of a field, delivered as its directives say
-and private planField (state : PlanState) (info : ExecutionInfo) : ExecutionInfo =
-    let executionPlan = plan state info
-    match info.Ast with
-    | Deferred -> { executionPlan with Kind = ResolveDeferred executionPlan }
-    | Live -> { executionPlan with Kind = ResolveLive executionPlan }
-    | Streamed mode -> { executionPlan with Kind = ResolveStreamed (executionPlan, mode) }
-    | Planned -> executionPlan
 
 /// <summary>
 /// The plan of the selection set of a field returning an object or an abstract type, reused for the same field and return
@@ -963,20 +970,20 @@ and private planSelectionSet (state : PlanState) (owner : ExecutionInfo) (select
         let scope = {
             Owner = owner
             CreateInfo = createInfo
-            DeferredFragments = Dictionary<_, _> (referencePairComparer ())
+            DeferredFragments = Dictionary<_, _> (fragmentTypeComparer)
         }
         planFields state scope owner.ReturnDef objectDefs selectionSet
     match owner.ReturnDef with
     | Abstract abstractDef ->
         ctx.Schema.GetPossibleTypes abstractDef
-        |> planWith (abstractionInfo ctx state.FieldDefs)
+        |> planWith (abstractionInfo ctx)
         |> Seq.map (fun (KeyValue (typeName, fields)) -> typeName, fields.ToList ())
         |> Map.ofSeq
         |> ResolveAbstraction
     | returnDef ->
         let objectDef : ObjectDef = downcast returnDef
         [| objectDef |]
-        |> planWith (fun _ objectDef field includer -> ValueSome (objectInfo ctx state.FieldDefs objectDef field includer))
+        |> planWith (fun _ objectDef field includer -> ValueSome (objectInfo ctx objectDef field includer))
         |> plannedFieldsOf objectDef
         |> SelectFields
 
@@ -1002,15 +1009,17 @@ and private planFields
     (objectDefs : ObjectDef[])
     (selectionSet : Selection list)
     : Dictionary<string, PlannedFields> =
-    let typeFields = Dictionary<string, PlannedFields> (StringComparer.Ordinal)
+    let typeFields = Dictionary<string, PlannedFields> (objectDefs.Length, StringComparer.Ordinal)
+    // Every object type gets the fields that stand in the selection set itself, while a fragment may be for a few types only
+    let commonFieldCount = selectionSet |> List.sumBy (fun selection -> if selection.IsField then 1 else 0)
     let fieldsOfType (objectDef : ObjectDef) =
         match typeFields.TryGetValue objectDef.Name with
         | true, fields -> fields
         | false, _ ->
-            let fields = PlannedFields state.Merger
+            let fields = PlannedFields (state.Merger, commonFieldCount)
             typeFields.Add (objectDef.Name, fields)
             fields
-    let spreads = Dictionary<struct (FragmentDefinition * Includer), HashSet<ObjectDef>> (referencePairComparer ())
+    let spreads = Dictionary<struct (FragmentDefinition * Includer), HashSet<ObjectDef>> (fragmentSpreadComparer)
     /// The object types that the fragment was not spread for under the conditions before
     let visitSpread (fragment : FragmentDefinition) (includer : Includer) (objectDefs : ObjectDef[]) =
         let spread = struct (fragment, includer)
@@ -1027,7 +1036,7 @@ and private planFields
             | Field field ->
                 for objectDef in objectDefs do
                     match scope.CreateInfo parentDef objectDef field includer with
-                    | ValueSome info -> (fieldsOfType objectDef).Merge (planField state info)
+                    | ValueSome info -> (fieldsOfType objectDef).Merge (plan state info |> withDelivery)
                     | ValueNone -> ()
             | FragmentSpread spread ->
                 match state.TryFindFragment spread.Name with
@@ -1065,6 +1074,7 @@ and private planFields
                             Identifier = identifier
                             Include = includer
                             Kind = ResolveDeferredFragment (label, fragmentId, enabled, fields)
+                            IsNullable = false
                     }
         | ValueNone ->
             let objectDefs =
