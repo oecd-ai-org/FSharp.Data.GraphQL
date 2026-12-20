@@ -1218,7 +1218,7 @@ let internal coerceVariables
                         VarDef = varDef
                         Input = jsonElement
                     }
-                    coerceVariableValue (ctx, inputContext)
+                    coerceVariable (ctx, inputContext)
                     |> Result.mapError (
                         List.map (fun err ->
                             match err with
