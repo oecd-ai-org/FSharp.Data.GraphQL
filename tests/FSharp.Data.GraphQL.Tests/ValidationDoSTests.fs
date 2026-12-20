@@ -44,7 +44,7 @@ and QueryType : ObjectDef<obj> =
                 Define.Field ("field", QueryType, (fun _ root -> root))
                 Define.Field ("me", UserType, (fun _ root -> root))
                 Define.Field ("user", UserType, (fun _ root -> root))
-                for name in [ "a"; "b"; "c"; "d"; "e" ] do
+                for name in [| "a"; "b"; "c"; "d"; "e" |] do
                     Define.Field (name, StringType, (fun _ _ -> ""))
                 Define.Field ("list", StringType, [ Define.Input ("x", ListOf IntType) ], (fun _ _ -> ""))
                 Define.Field ("items", StringType, [ Define.Input ("x", ListOf ItemType) ], (fun _ _ -> ""))
@@ -81,12 +81,20 @@ let private quickTimeout = TimeSpan.FromSeconds 1.0
 
 let private runIsolated (f : unit -> 'T) : 'T = runOnSmallStack timeout f
 
-let private errorMessages (result : ValidationResult<GQLProblemDetails>) =
+let private errorsOf (result : ValidationResult<GQLProblemDetails>) =
     match result with
-    | ValidationError errors -> errors |> List.map _.Message
+    | ValidationError errors -> errors
     | Success ->
         fail "Expected validation errors, but the document is valid."
         []
+
+let private errorMessages (result : ValidationResult<GQLProblemDetails>) = errorsOf result |> List.map _.Message
+
+/// The path of an error as the names of its segments
+let private errorPath (error : GQLProblemDetails) =
+    match error.Path with
+    | Include path -> path |> List.map string
+    | Skip -> []
 
 let private tooManySelections limit = $"The document recursively requests too many selections (more than %i{limit})."
 
@@ -250,22 +258,22 @@ let ``Validation of a cyclic fragment bomb completes quickly`` () =
         |> ignore
     let errors = runIsolated (fun () -> validate (document.ToString ()) |> errorMessages)
     errors
-    |> List.filter (fun message -> message.EndsWith ("is making a cyclic reference.", StringComparison.Ordinal))
-    |> List.length
+    |> Seq.filter (fun message -> message.EndsWith ("is making a cyclic reference.", StringComparison.Ordinal))
+    |> Seq.length
     |> equals 30
 
 [<Fact>]
 let ``Validation of fragments that all spread each other completes quickly`` () =
     // Following the spreads per path visits every ordering of the fragments: 11! paths
-    let names = [ for i in 0..11 -> $"F%i{i}" ]
+    let names = [| for i in 0..11 -> $"F%i{i}" |]
     let document = StringBuilder ()
     document.AppendLine "query Q($unused: Int) { ...F0 }"
     |> ignore
     for name in names do
         let spreads =
             names
-            |> List.filter (fun other -> other <> name)
-            |> List.map (fun other -> $"...%s{other} @defer")
+            |> Seq.filter (fun other -> other <> name)
+            |> Seq.map (fun other -> $"...%s{other} @defer")
             |> String.concat " "
         document.AppendLine $"fragment %s{name} on Query {{ a %s{spreads} }}"
         |> ignore
@@ -487,7 +495,7 @@ let ``Fragment chain deeper than the nesting limit is rejected`` () =
 
 [<Fact>]
 let ``Validation errors are capped`` () =
-    let fields = [ for i in 0..499 -> $"zz%i{i}" ] |> String.concat " "
+    let fields = String.Join (" ", Seq.init 500 (fun i -> $"zz%i{i}"))
     let errors = validate $"{{ %s{fields} }}" |> errorMessages
     errors
     |> List.length
@@ -501,7 +509,7 @@ let ``Collecting validation errors stops once the limit is exceeded`` () =
     let called = ref 0
     use _ = ErrorLimit.within 3
     let result =
-        [ 1..1_000 ]
+        seq { 1..1_000 }
         |> ValidationResult.collect (fun i ->
             called.Value <- called.Value + 1
             AstError.AsResult $"error %i{i}"
@@ -591,17 +599,10 @@ let ``Argument uniqueness rule counts the arguments of a failing field once howe
 
 [<Fact>]
 let ``Validation reports the path of every selection of a failing field`` () =
-    let paths =
-        match validateArgumentUniqueness (getContext "{ ...F outer: field { ...F } } fragment F on Query { a(x: 1, x: 2) }") with
-        | Success -> []
-        | ValidationError errors ->
-            errors
-            |> List.map (fun error ->
-                match error.Path with
-                | Include path -> path |> List.map string
-                | Skip -> []
-            )
-    paths
+    getContext "{ ...F outer: field { ...F } } fragment F on Query { a(x: 1, x: 2) }"
+    |> validateArgumentUniqueness
+    |> errorsOf
+    |> List.map errorPath
     |> equals [ [ "F"; "a" ]; [ "a" ]; [ "outer"; "a" ] ]
 
 [<Fact>]
@@ -636,9 +637,9 @@ let ``Validation checks the field of a fragment against the variables of each op
 
 [<Fact>]
 let ``Validation of a list argument selected by many operations checks its literals once`` () =
-    // Checking the items again in each of the operations builds the fields of the input type for each of a million items
+    // Checking the items again in each of the operations goes through two and a half million items
     let items = String.Join (", ", Seq.replicate 1_000 """{ name: "x" }""")
-    let operations = String.Join (" ", Seq.init 1_000 (fun i -> $"query Q%i{i} {{ ...F }}"))
+    let operations = String.Join (" ", Seq.init 2_500 (fun i -> $"query Q%i{i} {{ ...F }}"))
     let document = Parser.parse $"%s{operations} fragment F on Query {{ items(x: [%s{items}]) }}"
     let struct (result, allocated) =
         runIsolated (fun () -> allocatedBy (fun () -> validateDocument introspectionSchema document))
@@ -720,7 +721,7 @@ let ``Directive arguments of a fragment spread many times are rejected`` (select
 
 [<Fact>]
 let ``Validation reporting fifty thousand errors completes quickly`` () =
-    let fields = [ for i in 0..49_999 -> $"zz%i{i}" ] |> String.concat " "
+    let fields = String.Join (" ", Seq.init 50_000 (fun i -> $"zz%i{i}"))
     let document = Parser.parse $"{{ %s{fields} }}"
     let errors =
         runIsolated (fun () ->
@@ -770,11 +771,11 @@ let ``Invalid defaults of variables are not searched for a field that references
 let ``Invalid variable defaults do not check the literals of a shared field again`` () =
     let items = String.Join (", ", Seq.replicate 1_000 """{ name: "x" }""")
     let operations =
-        String.Join (" ", Seq.init 1_000 (fun i -> $"query Q%i{i}($v: Item = {{ name: 1 }}) {{ ...F }}"))
+        String.Join (" ", Seq.init 2_500 (fun i -> $"query Q%i{i}($v: Item = {{ name: 1 }}) {{ ...F }}"))
     let context = getContext $"%s{operations} fragment F on Query {{ items(x: [%s{items}, $v]) }}"
     let struct (result, allocated) =
         runIsolated (fun () -> allocatedBy (fun () -> validateInputValues context))
-    result |> errorMessages |> List.length |> equals 1_000
+    result |> errorMessages |> List.length |> equals 2_500
     Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
 
 [<Fact>]
@@ -832,10 +833,8 @@ let ``Variable uniqueness of many variables with the same hash code completes qu
 [<Fact>]
 let ``Unused variable rule completes quickly for many variables and values`` () =
     // Searching the whole document once per variable takes twenty thousand passes over a hundred thousand values
-    let variables =
-        [ for i in 0..19_999 -> $"$v%i{i}: Int" ]
-        |> String.concat " "
-    let values = [ for i in 0..99_999 -> string i ] |> String.concat ", "
+    let variables = String.Join (" ", Seq.init 20_000 (fun i -> $"$v%i{i}: Int"))
+    let values = String.Join (", ", Seq.init 100_000 string)
     let context = getContext $"query Q(%s{variables}) {{ a(list: [%s{values}]) }}"
     let errors = runIsolated (fun () -> validateAllVariablesUsed context |> errorMessages)
     errors |> List.length |> equals 20_000
@@ -940,8 +939,9 @@ let ``Field merging rule reports as many errors as validation is asked for`` () 
 /// </summary>
 let private getItemsContext (fields : FieldDef<obj> seq) (document : string) =
     let itemType = Define.Interface<obj> ("Item", [ Define.Field ("id", StringType) ])
-    let types = [
-        for i, field in Seq.indexed fields do
+    let types =
+        fields
+        |> Seq.mapi (fun i field ->
             Define.Object<obj>(
                 $"T%i{i}",
                 [ Define.Field ("id", StringType, (fun _ _ -> "")); field ],
@@ -949,7 +949,8 @@ let private getItemsContext (fields : FieldDef<obj> seq) (document : string) =
                 isTypeOf = (fun _ -> false)
             )
             :> NamedDef
-    ]
+        )
+        |> List.ofSeq
     let queryType =
         Define.Object<obj>("Query", [ Define.Field ("items", Nullable itemType, (fun _ _ -> Option<obj>.None)) ])
     getContextIn (Schema (queryType, config = { SchemaConfig.Default with Types = types })) document
@@ -1013,24 +1014,21 @@ let private getTwoLevelContext (count : int) (document : string) =
     let interfaceType (name : string) = Define.Interface<obj> (name, [ Define.Field ("id", StringType) ])
     let firstInterface = interfaceType "I1"
     let secondInterface = interfaceType "I2"
-    let implementation (name : string) (interfaceType : InterfaceDef<obj>) (field : FieldDef<obj>) =
+    let implementation (name : string) (interfaceType : InterfaceDef<obj>) (field : FieldDef<obj>) : NamedDef =
         Define.Object<obj>(
             name,
             [ Define.Field ("id", StringType, (fun _ _ -> "")); field ],
             interfaces = [ interfaceType ],
             isTypeOf = (fun _ -> false)
         )
-    let firstLevel = [
-        for i in 0 .. count - 1 ->
+    let types = [
+        for i in 0 .. count - 1 do
             implementation $"T%i{i}" firstInterface (Define.Field ("b", Nullable secondInterface, (fun _ _ -> Option<obj>.None)))
-    ]
-    let secondLevel = [
-        for i in 0 .. count - 1 ->
+        for i in 0 .. count - 1 do
             implementation $"U%i{i}" secondInterface (Define.Field ("x", IntType, [ Define.Input ("p", IntType) ], (fun _ _ -> 0)))
     ]
     let queryType =
         Define.Object<obj>("Query", [ Define.Field ("a", Nullable firstInterface, (fun _ _ -> Option<obj>.None)) ])
-    let types = [ yield! Seq.cast<NamedDef> firstLevel; yield! Seq.cast<NamedDef> secondLevel ]
     getContextIn (Schema (queryType, config = { SchemaConfig.Default with Types = types })) document
 
 [<Fact>]
@@ -1380,19 +1378,6 @@ let private missingField (name : string) (typeName : string) (field : string) =
 let private unknownField (name : string) (field : string) =
     $"Can not coerce argument '%s{name}'. The field '%s{field}' is not a valid field in the argument definition."
 
-/// The path of an error as the names of its segments
-let private errorPath (error : GQLProblemDetails) =
-    match error.Path with
-    | Include path -> path |> List.map string
-    | Skip -> []
-
-let private errorsOf (result : ValidationResult<GQLProblemDetails>) =
-    match result with
-    | ValidationError errors -> errors
-    | Success ->
-        fail "Expected validation errors, but the document is valid."
-        []
-
 [<Fact>]
 let ``Input value rule finds what is wrong with a value of a fragment once for all the operations spreading it`` () =
     // Each operation spreading the fragment reports the invalid item at the end of the list again, up to the error limit,
@@ -1414,8 +1399,9 @@ let ``Input value rule finds what is wrong with a value of a fragment once for a
     |> equals (List.replicate (DocumentLimitsDefaults.MaxValidationErrors + 1) (canNotCoerce "items"))
     // Each is reported at the selection that uses the value: the fragment first, then the operations in order
     errors
-    |> List.take 3
-    |> List.map errorPath
+    |> Seq.take 3
+    |> Seq.map errorPath
+    |> Seq.toList
     |> equals [ [ "B"; "one" ]; [ "Q0"; "one" ]; [ "Q1"; "one" ] ]
     Assert.InRange (allocated, 0L, allocationBudget)
 
@@ -1480,8 +1466,9 @@ let ``Input value rule does not go through the variables of a value for every op
     |> equals (List.replicate (DocumentLimitsDefaults.MaxValidationErrors + 1) (canNotCoerce "list"))
     // The fragment has no variables, so only the operations report the default value, each in order
     errors
-    |> List.take 2
-    |> List.map errorPath
+    |> Seq.take 2
+    |> Seq.map errorPath
+    |> Seq.toList
     |> equals [ [ "Q0"; "values" ]; [ "Q1"; "values" ] ]
     Assert.InRange (allocated, 0L, allocationBudget)
 
@@ -1532,48 +1519,50 @@ let ``Input value rule reports every error of a value in order for each operatio
     // value, and the errors of a default value are reported where the variable is used
     let context = getContextIn shapeSchema wrongValueDocument
     // What is wrong with the value, apart from the variables in it
-    let wrongValue = [
+    let wrongValue = [|
         missingField "point" "Point" "y"
         unknownField "point" "extra"
         canNotCoerce "label"
-    ]
-    let wrongItems = [ nullForNonNull "points"; canNotCoerce "points"; nullForNonNull "id" ]
+    |]
+    let wrongItems = [| nullForNonNull "points"; canNotCoerce "points"; nullForNonNull "id" |]
+    let reportedIn (definition : string) (messages : string seq) =
+        messages
+        |> Seq.map (fun message -> struct ($"%s{definition}>shape", message))
     let expected = [
         // The fragment is checked without the variables of an operation
-        yield! [ for message in wrongValue -> "F>shape", message ]
-        yield! [ for message in wrongItems -> "F>shape", message ]
+        yield! wrongValue |> reportedIn "F"
+        yield! wrongItems |> reportedIn "F"
         // The default values of all the variables are wrong: the first is used in an input object, the second in an item
         // of a list, and the third twice in the list, where it is an input object whose default value lacks a field
-        yield! [ for message in wrongValue -> "Q1>shape", message ]
-        yield! [
-            "Q1>shape", canNotCoerce "x"
-            "Q1>shape", canNotCoerce "y"
-            "Q1>shape", missingField "points" "Point" "y"
-            "Q1>shape", canNotCoerce "x"
-            "Q1>shape", nullForNonNull "points"
-            "Q1>shape", canNotCoerce "points"
-            "Q1>shape", missingField "points" "Point" "y"
-            "Q1>shape", canNotCoerce "x"
-            "Q1>shape", nullForNonNull "id"
-        ]
+        yield! wrongValue |> reportedIn "Q1"
+        yield!
+            [|
+                canNotCoerce "x"
+                canNotCoerce "y"
+                missingField "points" "Point" "y"
+                canNotCoerce "x"
+                nullForNonNull "points"
+                canNotCoerce "points"
+                missingField "points" "Point" "y"
+                canNotCoerce "x"
+                nullForNonNull "id"
+            |]
+            |> reportedIn "Q1"
         // The default values of the variables defined are right
-        yield! [ for message in wrongValue -> "Q2>shape", message ]
-        yield! [ for message in wrongItems -> "Q2>shape", message ]
+        yield! wrongValue |> reportedIn "Q2"
+        yield! wrongItems |> reportedIn "Q2"
         // There are no variables
-        yield! [ for message in wrongValue -> "Q3>shape", message ]
-        yield! [ for message in wrongItems -> "Q3>shape", message ]
+        yield! wrongValue |> reportedIn "Q3"
+        yield! wrongItems |> reportedIn "Q3"
         // The type of a variable that is not an input type, which no default value can match
-        yield! [ for message in wrongValue -> "Q4>shape", message ]
-        yield! [
-            "Q4>shape", canNotCoerce "x"
-            "Q4>shape", nullForNonNull "points"
-            "Q4>shape", canNotCoerce "points"
-            "Q4>shape", nullForNonNull "id"
-        ]
+        yield! wrongValue |> reportedIn "Q4"
+        yield!
+            [| canNotCoerce "x"; nullForNonNull "points"; canNotCoerce "points"; nullForNonNull "id" |]
+            |> reportedIn "Q4"
     ]
     let errors = runIsolated (fun () -> validateInputValues context |> errorsOf)
     errors
-    |> List.map (fun error -> String.Join (">", errorPath error), error.Message)
+    |> List.map (fun error -> struct (String.Join (">", errorPath error), error.Message))
     |> equals expected
 
 [<Fact>]
@@ -1584,7 +1573,7 @@ let ``Input value rule reports the same first errors of a value in order whateve
     let reported () =
         validateInputValues context
         |> errorsOf
-        |> List.map (fun error -> errorPath error, error.Message)
+        |> List.map (fun error -> struct (errorPath error, error.Message))
     let allErrors = runIsolated reported
     Assert.NotEmpty allErrors
     for limit in 0 .. allErrors.Length do
@@ -1594,7 +1583,7 @@ let ``Input value rule reports the same first errors of a value in order whateve
                 reported ()
             )
         // One error beyond the limit is enough to know that validation reports too many
-        equals (limit, List.truncate (limit + 1) allErrors) (limit, limited)
+        equals (struct (limit, List.truncate (limit + 1) allErrors)) (struct (limit, limited))
 
 /// The errors, up to the error limit, of a query whose variable $p has a default value with three errors, each of which
 /// every use of the variable reports for the argument that uses it

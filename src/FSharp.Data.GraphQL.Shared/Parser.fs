@@ -187,10 +187,14 @@ module internal Internal =
     let inputObject =
         betweenCharsMany '{' '}' (pairBetween ':' name inputValue <?> "ObjectField")
         >>= fun fields ->
-            let names = HashSet<string> (StringComparer.Ordinal)
-            match fields |> List.tryFind (fun (name, _) -> not (names.Add name)) with
-            | Some (name, _) -> fail $"There can be only one input field named '%s{name}'."
-            | None -> preturn (Map.ofList fields)
+            let map = Map.ofList fields
+            // The map has one entry for each name, so it has fewer of them than the list only when a name is given twice
+            if map.Count = fields.Length then
+                preturn map
+            else
+                let names = HashSet<string> (StringComparer.Ordinal)
+                let name, _ = fields |> List.find (fun (name, _) -> not (names.Add name))
+                fail $"There can be only one input field named '%s{name}'."
 
     // 2.9.7 List Value
     let listValue = betweenCharsMany '[' ']' (token_ws inputValue <?> "Value")

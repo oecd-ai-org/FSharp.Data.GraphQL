@@ -71,7 +71,8 @@ module internal ErrorLimit =
     /// The first errors of the list, up to the one that exceeds the limit
     let truncate (errors : 'Err list) =
         match current () with
-        | Int32.MaxValue -> errors
+        // Most fields have an error or two, so the list is copied only when some of its errors are left out
+        | limit when errors.Length - 1 <= limit -> errors
         | limit -> errors |> List.truncate (limit + 1)
 
 module ValidationResult =
@@ -94,26 +95,30 @@ module ValidationResult =
     /// it: each of them can hold as many errors as the limit allows.
     /// </remarks>
     let collect (f : 'T -> ValidationResult<'Err>) (xs : 'T seq) : ValidationResult<'Err> =
-        // Appending to the accumulated list with @@ copies it on every step,
-        // which makes a validation reporting many errors quadratic
-        let limit = ErrorLimit.current ()
-        let mutable errors = ListCollector<'Err> ()
-        let mutable count = 0
-        let mutable failed = false
-        use items = xs.GetEnumerator ()
-        try
-            while count <= limit && items.MoveNext () do
-                match f items.Current with
-                | Success -> ()
-                | ValidationError e ->
-                    failed <- true
-                    errors.AddMany e
-                    count <- count + e.Length
-                    if limit <> Int32.MaxValue then
-                        ErrorLimit.set (max 0 (limit - count))
-        finally
-            ErrorLimit.set limit
-        if failed then ValidationError (errors.Close ()) else Success
+        match xs with
+        // Most fields have no arguments, directives or selections, and even an empty list allocates an enumerator
+        | :? ('T list) as items when items.IsEmpty -> Success
+        | _ ->
+            // Appending to the accumulated list with @@ copies it on every step,
+            // which makes a validation reporting many errors quadratic
+            let limit = ErrorLimit.current ()
+            let mutable errors = ListCollector<'Err> ()
+            let mutable count = 0
+            let mutable failed = false
+            use items = xs.GetEnumerator ()
+            try
+                while count <= limit && items.MoveNext () do
+                    match f items.Current with
+                    | Success -> ()
+                    | ValidationError e ->
+                        failed <- true
+                        errors.AddMany e
+                        count <- count + e.Length
+                        if limit <> Int32.MaxValue then
+                            ErrorLimit.set (max 0 (limit - count))
+            finally
+                ErrorLimit.set limit
+            if failed then ValidationError (errors.Close ()) else Success
 
     let mapErrors (f : 'Err1 -> 'Err2) (res : ValidationResult<'Err1>) : ValidationResult<'Err2> =
         match res with
