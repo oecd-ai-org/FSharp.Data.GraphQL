@@ -46,7 +46,7 @@ let private implementation (nodeType : InterfaceDef<Node>) (childType : OutputDe
         ]
     )
 
-let private schemaOf (nodeType : InterfaceDef<Node>) (implementations : ObjectDef<Node> list) (root : Node) =
+let private schemaOf (nodeType : InterfaceDef<Node>) (implementations : ObjectDef<Node> seq) (root : Node) =
     let queryType =
         Define.Object<obj>(
             "Query",
@@ -79,8 +79,8 @@ let private root = {
 let private nodeSchemaWith (root : Node) =
     let nodeType = nodeInterface ()
     let implementations =
-        [ "A"; "B"; "C" ]
-        |> List.map (implementation nodeType (Nullable nodeType))
+        [| "A"; "B"; "C" |]
+        |> Seq.map (implementation nodeType (Nullable nodeType))
     schemaOf nodeType implementations root
 
 let private nodeSchema () = nodeSchemaWith root
@@ -91,11 +91,14 @@ let private executor = Executor (nodeSchema ())
 /// with the given node as the root
 let private covariantSchema (root : Node) =
     let nodeType = nodeInterface ()
-    let bTypes = [ for i in 0..3 -> implementation nodeType (Nullable nodeType) $"B%i{i}" ]
-    let aTypes =
-        bTypes
-        |> List.mapi (fun i bType -> implementation nodeType (Nullable bType) $"A%i{i}")
-    schemaOf nodeType [ yield! aTypes; yield! bTypes ] root
+    let bTypes = [| for i in 0..3 -> implementation nodeType (Nullable nodeType) $"B%i{i}" |]
+    let implementations = seq {
+        yield!
+            bTypes
+            |> Seq.mapi (fun i bType -> implementation nodeType (Nullable bType) $"A%i{i}")
+        yield! bTypes
+    }
+    schemaOf nodeType implementations root
 
 let private covariantExecutor = Executor (covariantSchema root)
 
@@ -108,10 +111,7 @@ let private planIsolated (executor : Executor<obj>) (query : string) =
     match runOnSmallStack timeout (fun () -> executor.CreateExecutionPlan query) with
     | Ok plan -> plan
     | Error (struct (_, errors)) ->
-        let messages =
-            errors
-            |> List.map _.Message
-            |> String.concat Environment.NewLine
+        let messages = String.Join (Environment.NewLine, errors |> Seq.map _.Message)
         failwith $"Expected an execution plan, but the document was rejected:%s{Environment.NewLine}%s{messages}"
 
 /// Plans the first operation of the document without validating it, so that the document can exceed the limits of validation
@@ -234,27 +234,24 @@ let private fieldsUnder (fields : ExecutionInfo list) =
 let ``Planning a field selected many times with different selections completes quickly`` () =
     // Merging the selections of the field one after another copies its growing selection set every time
     let count = 20_000
-    let aliases = [ for i in 1..count -> $"x%i{i}" ]
+    let aliases = [| for i in 1..count -> $"x%i{i}" |]
     let selectedWith (wrap : string -> string) =
-        aliases
-        |> Seq.map (fun alias -> wrap $"{{ %s{alias}: id }}")
-        |> String.concat " "
+        String.Join (" ", aliases |> Seq.map (fun alias -> wrap $"{{ %s{alias}: id }}"))
     let schema = nodeSchema ()
 
     let underInterface = selectedWith (fun selection -> $"child %s{selection}")
     let plan = planWithoutValidation schema $"{{ node {{ %s{underInterface} }} }}"
-    plan.Fields
-    |> fieldsUnder
-    |> fieldsUnder
-    |> List.map _.Identifier
-    |> equals aliases
+    Assert.Equal<string> (
+        aliases,
+        plan.Fields
+        |> fieldsUnder
+        |> fieldsUnder
+        |> Seq.map _.Identifier
+    )
 
     let underObject = selectedWith (fun selection -> $"... {{ node %s{selection} }}")
     let plan = planWithoutValidation schema $"{{ %s{underObject} }}"
-    plan.Fields
-    |> fieldsUnder
-    |> List.map _.Identifier
-    |> equals aliases
+    Assert.Equal<string> (aliases, plan.Fields |> fieldsUnder |> Seq.map _.Identifier)
 
 /// The field child nested to the depth, selecting id at the bottom, with the selection of one level under a type condition
 let private chainWithCondition (depth : int) (conditionLevel : int) =
@@ -291,7 +288,7 @@ let ``Planning a field selected under type conditions at many levels is rejected
 let ``Planning many fields of an interface with many implementations is rejected`` () =
     // Every field is planned for each of the implementations
     let nodeType = nodeInterface ()
-    let implementations = [ for i in 1..50 -> implementation nodeType (Nullable nodeType) $"T%i{i}" ]
+    let implementations = Seq.init 50 (fun i -> implementation nodeType (Nullable nodeType) $"T%i{i}")
     let executor = Executor (schemaOf nodeType implementations root)
     let fields = String.Join (" ", Seq.init 10_000 (fun i -> $"a%i{i}: id"))
     let error = rejectedPlanErrors executor $"{{ node {{ %s{fields} }} }}" |> Assert.Single
@@ -339,27 +336,21 @@ let ``Merging disabled fragments of a deferred fragment into a plan that is too 
 [<Fact>]
 let ``Planning many aliased fields completes quickly`` () =
     // Searching the fields planned so far for every field is quadratic in the number of fields
-    let fields =
-        [ for i in 0..99_999 -> $"a%i{i}: hello" ]
-        |> String.concat " "
+    let fields = String.Join (" ", Seq.init 100_000 (fun i -> $"a%i{i}: hello"))
     let plan = planWithoutValidation (nodeSchema ()) $"{{ %s{fields} }}"
     plan.Fields |> List.length |> equals 100_000
 
 [<Fact>]
 let ``Planning many deferred fragments completes quickly`` () =
     // Appending every deferred fragment to the fields planned so far is quadratic in the number of fragments
-    let fragments =
-        [ for i in 0..49_999 -> $"... @defer {{ d%i{i}: hello }}" ]
-        |> String.concat " "
+    let fragments = String.Join (" ", Seq.init 50_000 (fun i -> $"... @defer {{ d%i{i}: hello }}"))
     let plan = planWithoutValidation (nodeSchema ()) $"{{ hello %s{fragments} }}"
     plan.Fields |> List.length |> equals 50_001
 
 [<Fact>]
 let ``Executing many fields completes quickly`` () =
     // Collecting the fields of an object one after another is quadratic in the number of fields
-    let fields =
-        [ for i in 0..99_999 -> $"a%i{i}: hello" ]
-        |> String.concat " "
+    let fields = String.Join (" ", Seq.init 100_000 (fun i -> $"a%i{i}: hello"))
     let plan = planWithoutValidation (nodeSchema ()) $"{{ %s{fields} }}"
     let result = executeIsolated executor plan noVariables
     ensureDirect result
@@ -386,11 +377,8 @@ let ``Object list filter middleware collects the filters under an interface quic
         planIsolated executor $"{{ node {{%s{chain} ... on A {{ items(filter: {{ id: 1 }}) {{ id }} }} }} }}"
     let result = executeIsolated executor plan noVariables
     ensureDirect result <| fun _ errors -> empty errors
-    result.Metadata.TryFind<ObjectListFilters> "filters"
-    |> wantValueSome
-    |> Seq.map (fun (KeyValue (path, _)) -> path |> List.map string)
-    |> List.ofSeq
-    |> equals [ [ "node"; "items" ] ]
+    reportedFilters result
+    |> equals [ struct ([ "node"; "items" ], Equals ({ FieldName = "id"; Value = 1L }, null)) ]
 
 [<Fact>]
 let ``Object list filter middleware collects the filters under covariant implementations quickly`` () =
@@ -402,11 +390,10 @@ let ``Object list filter middleware collects the filters under covariant impleme
     let plan = planIsolated executor $"{{ node {{%s{chain} }} }}"
     let result = executeIsolated executor plan noVariables
     ensureDirect result <| fun _ errors -> empty errors
-    result.Metadata.TryFind<ObjectListFilters> "filters"
-    |> wantValueSome
-    |> Seq.map (fun (KeyValue (path, _)) -> path |> List.map string)
-    |> List.ofSeq
-    |> equals [ [ yield "node"; yield! List.replicate 20 "child"; yield "items" ] ]
+    reportedFilters result
+    |> equals [
+        struct ([ "node"; yield! List.replicate 20 "child"; "items" ], Equals ({ FieldName = "id"; Value = 1L }, null))
+    ]
 
 [<Fact>]
 let ``Object list filter middleware collects many filters nested deeply quickly`` () =
@@ -414,9 +401,7 @@ let ``Object list filter middleware collects many filters nested deeply quickly`
     // selections than validation allows, so it is planned without validation
     let schema = nodeSchema ()
     let executor = Executor (schema, [ Define.ObjectListFilterMiddleware<Node, Node>(true) ])
-    let lists =
-        [ for i in 0..23_999 -> $"l%i{i}: items(filter: {{ id: 1 }}) {{ id }}" ]
-        |> String.concat " "
+    let lists = String.Join (" ", Seq.init 24_000 (fun i -> $"l%i{i}: items(filter: {{ id: 1 }}) {{ id }}"))
     let chain = nestedAround 120 "child" $" ... on A {{ %s{lists} }}"
     let plan = planWithoutValidation schema $"{{ node {{%s{chain} }} }}"
     let result = executeIsolated executor plan noVariables
@@ -432,15 +417,12 @@ let ``Object list filter middleware reports the first filter of a list field fil
         let executor = Executor (nodeSchema (), [ Define.ObjectListFilterMiddleware<Node, Node>(true) ])
         let result = executeIsolated executor (planIsolated executor query) noVariables
         ensureDirect result <| fun _ errors -> empty errors
-        result.Metadata.TryFind<ObjectListFilters> "filters"
-        |> wantValueSome
-        |> Seq.map (fun (KeyValue (path, filter)) -> path |> List.map string, filter)
-        |> List.ofSeq
+        reportedFilters result
     filtersOf "{ node { ... on A { items(filter: { id: 1 }) { id } } ... on B { items(filter: { id: 2 }) { id } } } }"
-    |> equals [ [ "node"; "items" ], Equals ({ FieldName = "id"; Value = 1L }, null) ]
+    |> equals [ struct ([ "node"; "items" ], Equals ({ FieldName = "id"; Value = 1L }, null)) ]
     filtersOf
         "{ node { child { ... on A { items(filter: { id: 1 }) { id } } } ... on B { child { ... on C { items(filter: { id: 2 }) { id } } } } } }"
-    |> equals [ [ "node"; "child"; "items" ], Equals ({ FieldName = "id"; Value = 1L }, null) ]
+    |> equals [ struct ([ "node"; "child"; "items" ], Equals ({ FieldName = "id"; Value = 1L }, null)) ]
 
 [<Fact>]
 let ``Object list filter middleware reports no filter for a variable that is null or omitted`` () =
@@ -450,18 +432,15 @@ let ``Object list filter middleware reports no filter for a variable that is nul
         let executor = Executor (nodeSchema (), [ Define.ObjectListFilterMiddleware<Node, Node>(true) ])
         let result = executeIsolated executor (planIsolated executor query) variables
         ensureDirect result <| fun _ errors -> empty errors
-        result.Metadata.TryFind<ObjectListFilters> "filters"
-        |> wantValueSome
-        |> Seq.map (fun (KeyValue (path, filter)) -> path |> List.map string, filter)
-        |> List.ofSeq
+        reportedFilters result
     let nullVariable = noVariables.Add ("f", JsonDocument.Parse("null").RootElement)
-    for variables in [ noVariables; nullVariable ] do
+    for variables in [| noVariables; nullVariable |] do
         filtersOf "query ($f: ObjectListFilter) { node { ... on A { items(filter: $f) { id } } } }" variables
         |> equals []
         filtersOf
             "query ($f: ObjectListFilter) { node { ... on A { items(filter: $f) { id } } ... on B { items(filter: { id: 2 }) { id } } } }"
             variables
-        |> equals [ [ "node"; "items" ], Equals ({ FieldName = "id"; Value = 2L }, null) ]
+        |> equals [ struct ([ "node"; "items" ], Equals ({ FieldName = "id"; Value = 2L }, null)) ]
 
 [<Fact>]
 let ``Object list filter middleware accepts a deferred fragment at the root`` () =
@@ -470,9 +449,7 @@ let ``Object list filter middleware accepts a deferred fragment at the root`` ()
     let plan = planIsolated executor "{ ... @defer { hello } }"
     let result = executeIsolated executor plan noVariables
     ensureDeferred result <| fun _ errors _ -> empty errors
-    result.Metadata.TryFind<ObjectListFilters> "filters"
-    |> wantValueSome
-    |> empty
+    reportedFilters result |> empty
 
 [<Fact>]
 let ``Executing fragments deferred conditionally on a variable in the objects of a list completes quickly when the variable disables them`` () =
@@ -514,33 +491,32 @@ let ``Inlining a selection set on several threads at once merges it once`` () =
     // An exception that leaves a thread ends the process, so the threads hand theirs to the test
     let failures = ConcurrentQueue<exn> ()
     use start = new ManualResetEventSlim ()
-    let threads =
-        [
-            for index in 0 .. threadCount - 1 ->
-                let thread =
-                    Thread(
-                        (fun () ->
-                            start.Wait ()
-                            try
-                                results[index] <- cache.GetOrInline (fields, mergeSlowly)
-                            with ex ->
-                                failures.Enqueue ex
-                        ),
-                        IsBackground = true
-                    )
-                thread.Start ()
-                thread
-        ]
+    let threads = [|
+        for index in 0 .. threadCount - 1 ->
+            let thread =
+                Thread(
+                    (fun () ->
+                        start.Wait ()
+                        try
+                            results[index] <- cache.GetOrInline (fields, mergeSlowly)
+                        with ex ->
+                            failures.Enqueue ex
+                    ),
+                    IsBackground = true
+                )
+            thread.Start ()
+            thread
+    |]
     start.Set ()
     // One deadline for all of the workers, so that a deadlock fails the test, and says which workers it holds, instead of
     // hanging the test run
     let deadline = Stopwatch.StartNew ()
-    let unfinished = [
+    let unfinished = [|
         for index in 0 .. threadCount - 1 do
             if not (threads[index].Join (max TimeSpan.Zero (timeout - deadline.Elapsed))) then
                 index
-    ]
-    if not unfinished.IsEmpty then
+    |]
+    if unfinished.Length > 0 then
         fail $"Workers %A{unfinished} of %i{threadCount} did not finish within %O{timeout}, so GetOrInline is deadlocked or too slow."
     Assert.Empty failures
     Assert.Equal (1, merges.Value)

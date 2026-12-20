@@ -1580,16 +1580,13 @@ let ``Object list filter: Must return the filters of deferred and streamed field
             )
         let result = execute query
         ensureDeferred result <| fun _ errors _ -> empty errors
-        result.Metadata.TryFind<ObjectListFilters>("filters")
-        |> wantValueSome
-        |> Seq.map (fun (KeyValue (path, filter)) -> path, filter)
-        |> List.ofSeq
+        reportedFilters result
     // A streamed list field under a deferred field
     filtersOf "A (id : 1) @defer { first : subjects (filter : { id : 2 }) @stream { ...Value } }"
-    |> equals [ [ box "A"; box "first" ], Equals ({ FieldName = "id"; Value = 2L }, null) ]
+    |> equals [ struct ([ "A"; "first" ], Equals ({ FieldName = "id"; Value = 2L }, null)) ]
     // A deferred list field
     filtersOf "B (id : 4) { second : subjects (filter : { id : 6 }) @defer { ...Value } }"
-    |> equals [ [ box "B"; box "second" ], Equals ({ FieldName = "id"; Value = 6L }, null) ]
+    |> equals [ struct ([ "B"; "second" ], Equals ({ FieldName = "id"; Value = 6L }, null)) ]
 
 [<Fact>]
 let ``Query weight: Fractional weights are added up by the plan, so a request at the threshold up to the rounding passes`` () =
@@ -1711,11 +1708,12 @@ let sumsOfSelections (selections : WeightedSelection list) =
             ]
     sumsOfSet [] 0.0 selections
 
-let rec printSelection (selection : WeightedSelection) =
-    let children = selection.Selection |> List.map printSelection |> String.concat " "
+let rec printSelections (selections : WeightedSelection list) = String.Join (" ", selections |> Seq.map printSelection)
+
+and printSelection (selection : WeightedSelection) =
     match selection.Selection with
     | [] -> $"{selection.Alias} : {selection.Field}"
-    | _ -> $"{selection.Alias} : {selection.Field} {{ {children} }}"
+    | children -> $"{selection.Alias} : {selection.Field} {{ {printSelections children} }}"
 
 let rec generateSelections (random : Random) (depth : int) (prefix : string) =
     [
@@ -1788,7 +1786,7 @@ let ``Query weight: Randomized queries are rejected and weighed like the sums th
                 Selection = generateSelections random 1 $"r{root}_"
             }
         ]
-        let query = "{ " + (selections |> List.map printSelection |> String.concat " ") + " }"
+        let query = $"{{ {printSelections selections} }}"
         let plan =
             match executor.CreateExecutionPlan query with
             | Ok plan -> plan
@@ -1797,14 +1795,14 @@ let ``Query weight: Randomized queries are rejected and weighed like the sums th
         let sums = sumsOfSelections selections
         let total = selections |> List.fold (fun sum selection -> sum + weightOfSelection selection) 0.0
         // Thresholds at a sum, and next to it on either side, where the sum added in another order is on the other side
-        let thresholds = [
+        let thresholds = [|
             for _ in 1..3 do
                 let sum = sums[random.Next sums.Length]
-                yield sum
-                yield Math.BitDecrement sum
-                yield Math.BitIncrement sum
-        ]
-        for threshold in List.distinct thresholds do
+                sum
+                Math.BitDecrement sum
+                Math.BitIncrement sum
+        |]
+        for threshold in Seq.distinct thresholds do
             // A rejected request reports the first sum above the threshold, and an accepted one the sum of all weights
             let exceeding = sums |> List.tryFind (fun sum -> not (sum <= threshold))
             let describe (rejected : bool) (weight : float voption) = {|
@@ -1897,10 +1895,7 @@ let ``Object list filter: Must not read a filter argument of another type as an 
         | Direct (_, errors)
         | Deferred (_, errors, _) -> empty errors
         | _ -> fail $"Expected the data of the query, but got%s{Environment.NewLine}%A{result.Content}"
-        result.Metadata.TryFind<ObjectListFilters>("filters")
-        |> wantValueSome
-        |> Seq.map (fun (KeyValue (path, filter)) -> path, filter)
-        |> List.ofSeq
+        reportedFilters result
     let noVariables = ImmutableDictionary<string, JsonElement>.Empty
     let text = noVariables.Add ("f", JsonDocument.Parse("\"x\"").RootElement)
     filtersOf "{ Names (filter : \"x\") }" noVariables |> equals []
@@ -1911,7 +1906,7 @@ let ``Object list filter: Must not read a filter argument of another type as an 
     filtersOf "{ ... @defer { Names (filter : \"x\") } }" noVariables |> equals []
     // The filter of a list field of A is still reported
     filtersOf "{ A (id : 1) { subjects (filter : { id : 2 }) { __typename } } Names (filter : \"x\") }" noVariables
-    |> equals [ [ box "A"; box "subjects" ], Equals ({ FieldName = "id"; Value = 2L }, null) ]
+    |> equals [ struct ([ "A"; "subjects" ], Equals ({ FieldName = "id"; Value = 2L }, null)) ]
 
 [<Fact>]
 let ``Object list filter: Must coerce a literal filter by the type of the argument`` () =
@@ -1923,13 +1918,7 @@ let ``Object list filter: Must coerce a literal filter by the type of the argume
                 fun _ input _ ->
                     match input with
                     | InlineConstant (IntValue id) -> Ok (Equals ({ FieldName = "id"; Value = id }, null))
-                    | _ ->
-                        Error [
-                            {
-                                new IGQLError with
-                                    member _.Message = $"Expected an ID, but got %A{input}"
-                            }
-                        ]
+                    | _ -> IGQLError.createResultErrorList $"Expected an ID, but got %A{input}"
     }
     let buildingType =
         Define.Object<Building>("Building", [ Define.Field ("id", IntType, (fun _ (building : Building) -> building.Id)) ])
@@ -1948,11 +1937,8 @@ let ``Object list filter: Must coerce a literal filter by the type of the argume
         executor.AsyncExecute ("{ city { ids(filter: 2) } }", getMockInputContext, { clientId = 1 })
         |> sync
     ensureDirect result <| fun _ errors -> empty errors
-    result.Metadata.TryFind<ObjectListFilters>("filters")
-    |> wantValueSome
-    |> Seq.map (fun (KeyValue (path, filter)) -> path, filter)
-    |> List.ofSeq
-    |> equals [ [ box "city"; box "ids" ], Equals ({ FieldName = "id"; Value = 2L }, null) ]
+    reportedFilters result
+    |> equals [ struct ([ "city"; "ids" ], Equals ({ FieldName = "id"; Value = 2L }, null)) ]
 
 [<Fact>]
 let ``Object list filter: Must return the filter of a subscription field in Metadata`` () =
@@ -1985,35 +1971,29 @@ let ``Object list filter: Must return the filter of a subscription field in Meta
     match result with
     | Stream _ -> ()
     | _ -> fail $"Expected the events of the subscription, but got%s{Environment.NewLine}%A{result.Content}"
-    result.Metadata.TryFind<ObjectListFilters>("filters")
-    |> wantValueSome
-    |> Seq.map (fun (KeyValue (path, filter)) -> path, filter)
-    |> List.ofSeq
-    |> equals [ [ box "buildings" ], Equals ({ FieldName = "id"; Value = 2.0 }, null) ]
+    reportedFilters result
+    |> equals [ struct ([ "buildings" ], Equals ({ FieldName = "id"; Value = 2.0 }, null)) ]
 
 [<Fact>]
 let ``Object list filter: Must not return the filters of excluded fields in Metadata`` () =
-    let filteredPaths (query : string) =
+    let filtersOf (query : string) =
         let result = execute (parse query)
         match result with
         | Direct (_, errors)
         | Deferred (_, errors, _) -> empty errors
         | _ -> fail $"Expected the data of the query, but got%s{Environment.NewLine}%A{result.Content}"
-        result.Metadata.TryFind<ObjectListFilters>("filters")
-        |> wantValueSome
-        |> Seq.map _.Key
-        |> List.ofSeq
+        reportedFilters result
     let filteredList = "subjects(filter : { id : 2 }) @defer { __typename }"
 
     // Nothing under an excluded field is executed, so nothing there is filtered
-    filteredPaths $"{{ B (id : 4) {{ id }} A (id : 1) @skip(if : true) {{ %s{filteredList} }} }}"
+    filtersOf $"{{ B (id : 4) {{ id }} A (id : 1) @skip(if : true) {{ %s{filteredList} }} }}"
     |> equals []
-    filteredPaths "{ B (id : 4) { id subjects(filter : { id : 2 }) @include(if : false) { __typename } } }"
+    filtersOf "{ B (id : 4) { id subjects(filter : { id : 2 }) @include(if : false) { __typename } } }"
     |> equals []
 
     // The same field filters the list where it is not excluded
-    filteredPaths $"{{ B (id : 4) {{ id }} A (id : 1) @skip(if : false) {{ %s{filteredList} }} }}"
-    |> equals [ [ box "A"; box "subjects" ] ]
+    filtersOf $"{{ B (id : 4) {{ id }} A (id : 1) @skip(if : false) {{ %s{filteredList} }} }}"
+    |> equals [ struct ([ "A"; "subjects" ], Equals ({ FieldName = "id"; Value = 2L }, null)) ]
 
 [<Fact>]
 let ``Object list filter: Must not return the filters of excluded deferred fragments in Metadata`` () =
