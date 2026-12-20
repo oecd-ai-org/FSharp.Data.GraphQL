@@ -24,7 +24,7 @@ let ``Field merging compares the same pair of fields once however many spreads l
     let struct (result, allocated) =
         runIsolated (fun () -> allocatedBy (fun () -> validateDocument introspectionSchema document))
     result |> equals Success
-    Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
+    Assert.InRange (allocated, 0L, allocationBudget)
 
 /// Two fields with the same response name at every level, each selecting the subtree one level shallower, down to the leaves
 let rec private sameNameTree (depth : int) (leaf : bool -> string) (isLeft : bool) =

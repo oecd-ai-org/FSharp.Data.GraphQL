@@ -19,7 +19,7 @@ let ``Validation of a list argument selected by many fragment spreads checks its
     let struct (result, allocated) =
         runIsolated (fun () -> allocatedBy (fun () -> validateDocument introspectionSchema document))
     result |> equals Success
-    Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
+    Assert.InRange (allocated, 0L, allocationBudget)
 
 let private canNotCoerce name =
     $"Argument field or value named '%s{name}' can not be coerced. It does not match a valid literal representation for the type."
@@ -39,7 +39,7 @@ let ``Validation of a list argument selected by many operations checks its liter
     let struct (result, allocated) =
         runIsolated (fun () -> allocatedBy (fun () -> validateDocument introspectionSchema document))
     result |> equals Success
-    Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
+    Assert.InRange (allocated, 0L, allocationBudget)
 
 [<Theory>]
 [<InlineData("query($a: Int = $a) { list(x: [$a]) }", "a")>]
@@ -69,7 +69,7 @@ let ``Invalid variable defaults do not check the literals of a shared field agai
     let struct (result, allocated) =
         runIsolated (fun () -> allocatedBy (fun () -> validateInputValues context))
     result |> errorMessages |> List.length |> equals 2_500
-    Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
+    Assert.InRange (allocated, 0L, allocationBudget)
 
 [<Fact>]
 let ``Invalid defaults of variables are searched once for a field that many spreads select`` () =

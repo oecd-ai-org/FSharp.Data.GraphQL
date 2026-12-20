@@ -540,7 +540,7 @@ module Ast =
         /// The deepest nesting level; the selection set itself is level 1, and each field selection set, inline fragment, fragment spread, and list or object of an argument adds one.
         Depth : int
         /// The fragment spreads with the level of the selection set that contains each of them.
-        Spreads : struct (string * int)[]
+        Spreads : ResizeArray<struct (string * int)>
     }
 
     /// Whether the value is a list or an object, which hold other values
@@ -566,9 +566,11 @@ module Ast =
                         if holdsValues item then
                             pending.Push (struct (item, depth + 1))
                 | ObjectValue fields ->
-                    for KeyValue (_, field) in fields do
+                    fields
+                    |> Map.iter (fun _ field ->
                         if holdsValues field then
                             pending.Push (struct (field, depth + 1))
+                    )
                 | _ -> ()
         deepest
 
@@ -623,7 +625,7 @@ module Ast =
                         pending.Push (struct (field.SelectionSet, level + 1))
                 | InlineFragment fragment -> pending.Push (struct (fragment.SelectionSet, level + 1))
                 | FragmentSpread spread -> spreads.Add (struct (spread.Name, level))
-        { Selections = selections; Depth = depth; Spreads = spreads.ToArray () }
+        { Selections = selections; Depth = depth; Spreads = spreads }
 
     let private getFragmentShapes (fragments : Dictionary<string, FragmentDefinition>) =
         let shapes = Dictionary<string, SelectionSetShape> (fragments.Count, StringComparer.Ordinal)
@@ -638,65 +640,56 @@ module Ast =
     /// Iterative Tarjan's strongly connected components algorithm, linear in the number of fragment spreads.
     /// </remarks>
     let private findCyclicFragments (shapes : Dictionary<string, SelectionSetShape>) =
-        let targets = Dictionary<string, string[]> (shapes.Count, StringComparer.Ordinal)
-        for KeyValue (name, shape) in shapes do
-            targets.Add (
-                name,
-                shape.Spreads
-                |> Seq.map (fun struct (target, _) -> target)
-                |> Seq.filter shapes.ContainsKey
-                |> Seq.distinct
-                |> Seq.toArray
-            )
         let indexes = Dictionary<string, int> (shapes.Count, StringComparer.Ordinal)
         let lowLinks = Dictionary<string, int> (shapes.Count, StringComparer.Ordinal)
         let onStack = HashSet<string> (StringComparer.Ordinal)
         let componentStack = Stack<string> ()
         let cyclic = HashSet<string> (StringComparer.Ordinal)
-        let mutable nextIndex = 0
+        // Each entry is a fragment and the position of the next of its spreads to follow
+        let pending = Stack<struct (string * int)> ()
         let visit (name : string) =
-            indexes.Add (name, nextIndex)
-            lowLinks.Add (name, nextIndex)
-            nextIndex <- nextIndex + 1
+            let index = indexes.Count
+            indexes.Add (name, index)
+            lowLinks.Add (name, index)
             componentStack.Push name
             onStack.Add name |> ignore
+            pending.Push (struct (name, 0))
         for root in shapes.Keys do
             if not (indexes.ContainsKey root) then
-                // Each entry is a fragment and the position of the next spread target to explore
-                let work = Stack<struct (string * int)> ()
                 visit root
-                work.Push (struct (root, 0))
-                while work.Count > 0 do
-                    let struct (name, position) = work.Pop ()
-                    let nameTargets = targets[name]
-                    if position < nameTargets.Length then
-                        work.Push (struct (name, position + 1))
-                        let target = nameTargets[position]
-                        if not (indexes.ContainsKey target) then
-                            visit target
-                            work.Push (struct (target, 0))
+                while pending.Count > 0 do
+                    let struct (name, position) = pending.Pop ()
+                    let spreads = shapes[name].Spreads
+                    if position < spreads.Count then
+                        pending.Push (struct (name, position + 1))
+                        let struct (target, _) = spreads[position]
+                        if String.Equals (target, name, StringComparison.Ordinal) then
+                            // A fragment that spreads itself is a cycle without any other fragment
+                            cyclic.Add name |> ignore
                         elif onStack.Contains target then
                             lowLinks[name] <- min (lowLinks[name]) (indexes[target])
+                        elif shapes.ContainsKey target && not (indexes.ContainsKey target) then
+                            visit target
                     else
-                        if work.Count > 0 then
-                            let struct (parent, _) = work.Peek ()
+                        if pending.Count > 0 then
+                            let struct (parent, _) = pending.Peek ()
                             lowLinks[parent] <- min (lowLinks[parent]) (lowLinks[name])
                         if lowLinks[name] = indexes[name] then
-                            // The fragment is the root of a strongly connected component: pop the whole component
-                            let componentNames = ResizeArray<string> ()
+                            // The fragment is the root of a strongly connected component, which is on top of the stack. The
+                            // component is a cycle when it has other fragments too
+                            let isCycle = not (String.Equals (componentStack.Peek (), name, StringComparison.Ordinal))
                             let mutable isRoot = false
                             while not isRoot do
                                 let componentName = componentStack.Pop ()
                                 onStack.Remove componentName |> ignore
-                                componentNames.Add componentName
-                                isRoot <- String.Equals (componentName, name, StringComparison.Ordinal)
-                            if componentNames.Count > 1 || Array.contains name nameTargets then
-                                for componentName in componentNames do
+                                if isCycle then
                                     cyclic.Add componentName |> ignore
+                                isRoot <- String.Equals (componentName, name, StringComparison.Ordinal)
         cyclic
 
     /// <summary>
-    /// The named fragments whose spreads are inlined while the document is validated: all of them except the ones that form a cycle.
+    /// The named fragments whose spreads are inlined while the document is validated, by name: all of them except the ones that
+    /// form a cycle.
     /// </summary>
     /// <remarks>
     /// Following the spreads of a cycle inlines every simple path through it, which grows factorially with the size of the cycle.
@@ -730,10 +723,8 @@ module Ast =
     /// </para>
     /// </remarks>
     let internal measureDocument (selectionCap : int64) (ast : Document) : struct (int64 * int) =
-        let shapes =
-            getFragmentDefinitions ast
-            |> getFragmentsByName
-            |> getFragmentShapes
+        let fragments = getFragmentDefinitions ast |> getFragmentsByName
+        let shapes = getFragmentShapes fragments
         let cyclic = findCyclicFragments shapes
         let allFragmentSelections =
             (0L, shapes.Values)
@@ -755,7 +746,9 @@ module Ast =
                 else
                     reachesCycle <- reachesCycle || cyclic.Contains target
             struct (selections, depth, reachesCycle)
-        let pushMissingTargets (pending : Stack<string>) (shape : SelectionSetShape) =
+        // The fragments that are still to be inlined, each above those that spread it
+        let pending = Stack<string> ()
+        let pushMissingTargets (shape : SelectionSetShape) =
             let mutable pushed = false
             for spread in shape.Spreads do
                 let struct (target, _) = spread
@@ -765,22 +758,30 @@ module Ast =
             pushed
         let measure (shape : SelectionSetShape) =
             // Post-order over the spread targets, which form no cycle, so this terminates
-            let pending = Stack<string> ()
-            pushMissingTargets pending shape |> ignore
+            pushMissingTargets shape |> ignore
             while pending.Count > 0 do
                 let name = pending.Peek ()
                 if inlined.ContainsKey name then
                     pending.Pop () |> ignore
                 else
                     let nameShape = shapes[name]
-                    if not (pushMissingTargets pending nameShape) then
+                    if not (pushMissingTargets nameShape) then
                         pending.Pop () |> ignore
                         inlined.Add (name, inlineSpreads nameShape)
             inlineSpreads shape
+        let shapeOf (definition : Definition) =
+            match definition with
+            // The shapes of the fragments are known, except of one whose name an earlier fragment has
+            | FragmentDefinition fragment when
+                fragment.Name.IsSome
+                && LanguagePrimitives.PhysicalEquality fragments[fragment.Name.Value] fragment
+                ->
+                shapes[fragment.Name.Value]
+            | _ -> getSelectionSetShape definition.SelectionSet
         let mutable selections = 0L
         let mutable depth = 0
         for definition in ast.Definitions do
-            let struct (definitionSelections, definitionDepth, reachesCycle) = measure (getSelectionSetShape definition.SelectionSet)
+            let struct (definitionSelections, definitionDepth, reachesCycle) = measure (shapeOf definition)
             selections <- addSaturated selectionCap selections definitionSelections
             depth <- max depth definitionDepth
             // Validation follows everything that can nest by recursion, not only the selections
@@ -860,15 +861,15 @@ module Ast =
         // Counted in one pass: counting every name against all definitions is quadratic in the number of operations
         let counts = Dictionary<string, int> (StringComparer.Ordinal)
         let names = ResizeArray<string> ()
-        for operation in getOperationDefinitions ctx.Document do
-            match operation.Name with
-            | ValueSome name ->
+        for definition in ctx.Document.Definitions do
+            match definition with
+            | OperationDefinition { Name = ValueSome name } ->
                 match counts.TryGetValue name with
                 | true, count -> counts[name] <- count + 1
                 | false, _ ->
                     counts.Add (name, 1)
                     names.Add name
-            | ValueNone -> ()
+            | _ -> ()
         names
         |> ValidationResult.collect (fun name ->
             let count = counts[name]
@@ -890,6 +891,8 @@ module Ast =
                 "An anonymous operation must be the only operation in a document. This document has at least one anonymous operation and more than one operation."
 
     let internal validateSubscriptionSingleRootField (ctx : ValidationContext) =
+        // Only a subscription needs them. Unlike the fragments that are inlined, they include those of a cycle, which the walk
+        // below follows once
         let fragments = lazy (getFragmentDefinitions ctx.Document |> getFragmentsByName)
         ctx.Document.Definitions
         |> ValidationResult.collect (function
@@ -917,19 +920,18 @@ module Ast =
                             | true, frag -> pending.Push frag.SelectionSet
                             | false, _ -> ()
                         | FragmentSpread _ -> ()
-                // The message lists the names last found first
-                let fieldNames = namesInWalkOrder |> Seq.rev |> List.ofSeq
-                if fieldNames.Length <= 1 then
+                if namesInWalkOrder.Count <= 1 then
                     Success
                 else
-                    let fieldNamesAsString = System.String.Join (", ", fieldNames)
+                    // The message lists the names last found first
+                    let fieldNames = String.Join (", ", Seq.rev namesInWalkOrder)
                     match def.Name with
                     | ValueSome operationName ->
                         AstError.AsResult
-                            $"Subscription operations should have only one root field. Operation '%s{operationName}' has %i{fieldNames.Length} fields (%s{fieldNamesAsString})."
+                            $"Subscription operations should have only one root field. Operation '%s{operationName}' has %i{namesInWalkOrder.Count} fields (%s{fieldNames})."
                     | ValueNone ->
                         AstError.AsResult
-                            $"Subscription operations should have only one root field. Operation has %i{fieldNames.Length} fields (%s{fieldNamesAsString})."
+                            $"Subscription operations should have only one root field. Operation has %i{namesInWalkOrder.Count} fields (%s{fieldNames})."
             | _ -> Success)
 
     let internal validateSelectionFieldTypes (ctx : ValidationContext) =
@@ -2702,9 +2704,7 @@ module Ast =
                 | FragmentSpread spread -> spreads.Add spread.Name
             while pendingValues.Count > 0 do
                 match pendingValues.Pop () with
-                | ObjectValue fields ->
-                    for KeyValue (_, value) in fields do
-                        addValue value
+                | ObjectValue fields -> fields |> Map.iter (fun _ value -> addValue value)
                 | ListValue values ->
                     for value in values do
                         addValue value
@@ -2740,6 +2740,7 @@ module Ast =
         let unused = HashSet<string> (StringComparer.Ordinal)
         for definition in variableDefinitions do
             unused.Add definition.VariableName |> ignore
+        let mutable slots = unused.Count
         let struct (used, spreads) = getOwnVariableUsages [] selectionSet
         removeUsed unused used
         let followedFragments = HashSet<string> (StringComparer.Ordinal)
@@ -2749,6 +2750,12 @@ module Ast =
             if followedFragments.Add name then
                 match fragmentUsages name with
                 | ValueSome (struct (fragmentUsed, fragmentSpreads)) ->
+                    // A name that is removed leaves its slot in the set, and enumerating the set passes the empty slots as well: those
+                    // of all the variables that the operation uses itself, for every fragment. The set is therefore compacted once
+                    // most of its slots are empty, which takes less time in total than removing the names did
+                    if unused.Count < slots / 2 then
+                        unused.TrimExcess ()
+                        slots <- unused.Count
                     removeUsed unused fragmentUsed
                     for spread in fragmentSpreads do
                         pendingFragments.Push spread
@@ -3154,29 +3161,17 @@ module Ast =
         | Success ->
             let schemaInfo = SchemaInfo.FromIntrospectionSchema (schema)
             let context = getValidationContext schemaInfo ast
-            // A rule stops collecting errors once it has found more than are reported, so that it does not build
-            // the thousands of errors that a small document can cause, as in a field with many unknown arguments
-            // selected by many fragment spreads
+            // Both a rule and the collection of the errors of all the rules stop once more errors are found than are reported, so
+            // that the thousands of errors that a small document can cause are not built, as in a field with many unknown
+            // arguments selected by many fragment spreads
             use _ = ErrorLimit.within maxErrors
-            let errors = ResizeArray<GQLProblemDetails> ()
-            let mutable failed = false
-            let mutable validations = allValidations
-            while not validations.IsEmpty && errors.Count <= maxErrors do
-                match validations.Head context with
-                | Success -> ()
-                | ValidationError validationErrors ->
-                    failed <- true
-                    errors.AddRange validationErrors
-                validations <- validations.Tail
-            if not failed then
-                Success
-            elif errors.Count > maxErrors then
+            match allValidations |> ValidationResult.collect (fun validate -> validate context) with
+            | ValidationError errors when errors.Length > maxErrors ->
                 ValidationError [
-                    yield! Seq.take maxErrors errors
+                    yield! List.take maxErrors errors
                     AstError.Create "Too many validation errors, error limit reached. Validation aborted."
                 ]
-            else
-                ValidationError (List.ofSeq errors)
+            | result -> result
 
     /// Run all available Ast validations against the given Document and IntrospectionSchema
     let validateDocument (schema : IntrospectionSchema) (ast : Document) =

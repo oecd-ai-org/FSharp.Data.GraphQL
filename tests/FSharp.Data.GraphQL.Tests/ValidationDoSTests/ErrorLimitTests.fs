@@ -84,7 +84,7 @@ let ``Validation of duplicate arguments selected by many fragment spreads stays 
     errors
     |> List.length
     |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
-    Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
+    Assert.InRange (allocated, 0L, allocationBudget)
 
 [<Fact>]
 let ``Argument uniqueness rule counts the arguments of a failing field once however many spreads select it`` () =
