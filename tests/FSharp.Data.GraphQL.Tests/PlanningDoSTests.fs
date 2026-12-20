@@ -1,13 +1,10 @@
 module FSharp.Data.GraphQL.Tests.PlanningDoSTests
 
 open System
-open System.Collections.Concurrent
 open System.Collections.Immutable
-open System.Diagnostics
 open System.Text
 open System.Text.Json
 open System.Text.Json.Serialization
-open System.Threading
 open Xunit
 
 open FSharp.Data.GraphQL
@@ -297,44 +294,114 @@ let ``Planning many fields of an interface with many implementations is rejected
     let error = rejectedPlanErrors executor $"{{ node {{ %s{fields} }} }}" |> Assert.Single
     Assert.Equal (planIsTooLarge, error.Message)
 
-[<Fact>]
-let ``Executing fragments that a variable disables is rejected when merging them makes the plan too large`` () =
-    // Each fragment is planned on its own, so the selections are merged only when the variable disables the fragments
+[<Theory>]
+[<InlineData("{0}")>]
+[<InlineData("id ... @defer {{ {0} }}")>]
+let ``An operation is rejected when merging the fragments that a variable disables makes its plan too large`` (selectionFormat : string) =
+    // Each fragment is planned on its own, so the selections are merged only when the variable disables the fragments. Nothing is
+    // executed then, whichever object or deferred fragment holds the fragments
     let depth = 40
     let fragments =
         String.Join (" ", Seq.init depth (fun level -> $"... @defer(if: $f) {{ %s{chainWithCondition depth level} }}"))
-    let plan = planIsolated executor $"query Q($f: Boolean!) {{ node {{ %s{fragments} }} }}"
+    let selection = String.Format (selectionFormat, fragments)
+    let plan = planIsolated executor $"query Q($f: Boolean!) {{ node {{ %s{selection} }} }}"
+    let plan = { plan with Metadata = plan.Metadata.Add ("key", "value") }
     let variables = noVariables.Add ("f", JsonDocument.Parse("false").RootElement)
     let result = executeIsolated executor plan variables
-    ensureDirect result
-    <| fun data errors ->
-        data |> equals (upcast NameValueLookup.ofList [ "node", null ])
+    ensureRequestError result
+    <| fun errors ->
         let error = Assert.Single errors
         Assert.Equal (planIsTooLarge, error.Message)
+        match error.Extensions with
+        | Include extensions -> Assert.Equal (box ErrorKind.Validation, extensions[CustomErrorFields.Kind])
+        | Skip -> fail "Expected the kind of the error among its extensions"
+    result.Metadata.TryFind<string> "key" |> equals (ValueSome "value")
+
+/// Fragments that spread the next one twice, each time under another condition, with the selection at the end of the chain
+let private conditionalChain (depth : int) (typeName : string) (bottom : string) =
+    let fragments =
+        Seq.init depth (fun level -> $"fragment F%i{level} on %s{typeName} {{ ...F%i{level + 1} @include(if: $a) ...F%i{level + 1} @include(if: $b) }}")
+    String.Join (" ", fragments)
+    + $" fragment F%i{depth} on %s{typeName} {{ %s{bottom} }}"
 
 [<Fact>]
-let ``Merging disabled fragments of a deferred fragment into a plan that is too large fails only the deferred fragment`` () =
-    let depth = 40
+let ``Planning fragments that apply to none of the possible types completes quickly`` () =
+    // Every level doubles the number of fragments to read, which select nothing, as no value is both an A and a B
+    let query =
+        "query ($a: Boolean!, $b: Boolean!) { node { id ... on A { ... on Node { ... on B { ...F0 } } } } } "
+        + conditionalChain 100 "Node" "id"
+    let plan = planWithoutValidation (nodeSchema ()) query
+    plan.Fields
+    |> fieldsUnder
+    |> List.map _.Identifier
+    |> equals [ "id" ]
+
+[<Fact>]
+let ``Planning fragments that select nothing is rejected when there are too many of them`` () =
+    // Every level doubles the number of fragments to read, and the last one selects nothing for the type that they apply to
+    let query =
+        "query ($a: Boolean!, $b: Boolean!) { node { id ... on A { ...F0 } } } "
+        + conditionalChain 100 "Node" "... on B { id }"
+    let error =
+        Assert.Throws<AggregateException>(fun () -> planWithoutValidation (nodeSchema ()) query |> ignore)
+    let planningError = Assert.IsType<Planning.PlanTooLargeException>(error.GetBaseException ())
+    Assert.Equal (planIsTooLarge, planningError.Message)
+
+/// Deferred fragments that defer the next one twice, each selecting a field of its own
+let private deferredChain (depth : int) =
     let fragments =
-        String.Join (" ", Seq.init depth (fun level -> $"... @defer(if: $f) {{ %s{chainWithCondition depth level} }}"))
-    let plan = planIsolated executor $"query Q($f: Boolean!) {{ node {{ id ... @defer {{ %s{fragments} }} }} }}"
-    let variables = noVariables.Add ("f", JsonDocument.Parse("false").RootElement)
+        Seq.init depth (fun level ->
+            $"fragment F%i{level} on Node {{ a%i{level}: id ...F%i{level + 1} @defer(if: $f) ... {{ ...F%i{level + 1} @defer(if: $f, label: \"l%i{level}\") }} }}"
+        )
+    "query Q($f: Boolean!) { node { ...F0 @defer(if: $f) } } "
+    + String.Join (" ", fragments)
+    + $" fragment F%i{depth} on Node {{ a%i{depth}: id }}"
+
+[<Fact>]
+let ``Deferred fragments that defer the next ones several times are planned and delivered quickly`` () =
+    // Every level doubles the number of ways to the last fragment, which is planned and delivered once all the same
+    let depth = 60
+    let plan = planWithoutValidation (nodeSchema ()) (deferredChain depth)
+    let variables = noVariables.Add ("f", JsonDocument.Parse("true").RootElement)
     let result = executeIsolated executor plan variables
     ensureDeferred result
     <| fun data errors deferred ->
         empty errors
-        data
-        |> equals (upcast NameValueLookup.ofList [ "node", upcast NameValueLookup.ofList [ "id", upcast "1" ] ])
+        Assert.Empty (data["node"] :?> Output)
         use sub = Observer.create deferred
         sub.WaitCompleted ()
-        match List.ofSeq sub.Received with
-        | [ DeferredFragmentResult (data, errors, path, fragmentId); completed ] ->
-            data |> equals ValueNone
-            path |> equals [ box "node" ]
-            let error = Assert.Single errors
-            Assert.Equal (planIsTooLarge, error.Message)
-            completed |> equals (DeferredFragmentCompleted ([ "node" ], fragmentId))
-        | events -> fail $"Expected the errors of the fragment and its end, but got %A{events}"
+        sub.Received
+        |> Seq.filter _.IsDeferredFragmentResult
+        |> Seq.length
+        |> equals (depth + 1)
+
+[<Fact>]
+let ``Deferred fragments that a variable disables at every level are merged quickly`` () =
+    let depth = 60
+    let plan = planWithoutValidation (nodeSchema ()) (deferredChain depth)
+    let variables = noVariables.Add ("f", JsonDocument.Parse("false").RootElement)
+    let result = executeIsolated executor plan variables
+    ensureDirect result
+    <| fun data errors ->
+        empty errors
+        (data["node"] :?> Output).Keys
+        |> Seq.sort
+        |> Seq.toArray
+        |> equals (Array.init (depth + 1) (fun level -> $"a%i{level}") |> Array.sort)
+
+[<Theory>]
+[<InlineData("child")>]
+[<InlineData("...")>]
+[<InlineData("... on Node")>]
+let ``Conditions at every level of the deepest document are applied on a small stack`` (selection : string) =
+    // The condition of a fragment is a part of those of the fragments nested in it
+    let depth = DocumentLimitsDefaults.MaxNestingDepth - 2
+    let nested = nestedAround depth $"%s{selection} @include(if: $a) @skip(if: $b)" " id"
+    let plan = planIsolated executor $"query Q($a: Boolean!, $b: Boolean!) {{ node {{ first: id%s{nested} }} }}"
+    let variables =
+        noVariables.Add("a", JsonDocument.Parse("true").RootElement).Add ("b", JsonDocument.Parse("false").RootElement)
+    let result = executeIsolated executor plan variables
+    ensureDirect result <| fun _ errors -> empty errors
 
 [<Fact>]
 let ``Planning many aliased fields completes quickly`` () =
@@ -498,58 +565,6 @@ let ``Executing fragments deferred conditionally on a variable in the objects of
         |> equals (List.replicate 1_000 null)
 
 [<Fact>]
-let ``Applying the variables to a selection set on several threads at once merges it once`` () =
-    // The objects of a list may be executed on several threads, and every thread that asks for the selection set before
-    // the first merge is stored would run its own merge, the expensive part, unless only the stored entry runs it
-    let fields = (planIsolated executor "{ hello }").Fields
-    let cache = Execution.RequestSelectionSets ()
-    let merges = ref 0
-    let mergeSlowly (fields : ExecutionInfo list) =
-        Interlocked.Increment &merges.contents |> ignore
-        // Long enough for the other threads to ask for the same fields while this merge is still running
-        Thread.Sleep 500
-        Ok (fields |> List.map id)
-    let threadCount = 8
-    let results = Array.zeroCreate<ExecutionInfo list> threadCount
-    // An exception that leaves a thread ends the process, so the threads hand theirs to the test
-    let failures = ConcurrentQueue<exn> ()
-    use start = new ManualResetEventSlim ()
-    let threads =
-        [
-            for index in 0 .. threadCount - 1 ->
-                let thread =
-                    Thread(
-                        (fun () ->
-                            start.Wait ()
-                            try
-                                match cache.GetOrSelect (fields, mergeSlowly) with
-                                | Ok selected -> results[index] <- selected
-                                | Error errors -> failwith $"Unexpected errors: %A{errors}"
-                            with ex ->
-                                failures.Enqueue ex
-                        ),
-                        IsBackground = true
-                    )
-                thread.Start ()
-                thread
-        ]
-    start.Set ()
-    // One deadline for all of the workers, so that a deadlock fails the test, and says which workers it holds, instead of
-    // hanging the test run
-    let deadline = Stopwatch.StartNew ()
-    let unfinished = [
-        for index in 0 .. threadCount - 1 do
-            if not (threads[index].Join (max TimeSpan.Zero (timeout - deadline.Elapsed))) then
-                index
-    ]
-    if not unfinished.IsEmpty then
-        fail $"Workers %A{unfinished} of %i{threadCount} did not finish within %O{timeout}, so GetOrSelect is deadlocked or too slow."
-    Assert.Empty failures
-    Assert.Equal (1, merges.Value)
-    for result in results do
-        Assert.Same (results[0], result)
-
-[<Fact>]
 let ``Merging the plans of a field selected under many different concrete types completes quickly`` () =
     // Each plan holds the fields of another concrete type, as when a field is selected in fragments on thousands of the
     // implementations of an interface. Looking every type up in every plan again takes time quadratic in their number
@@ -561,10 +576,16 @@ let ``Merging the plans of a field selected under many different concrete types 
     | other -> fail $"Expected the plans to merge into the plan of an abstraction, but they merged into %A{other}"
 
 [<Fact>]
-let ``Reused plans keep the deferred fragments of the field reusing them`` () =
-    // A deferred fragment entry copies the field holding it, so a plan reused for another implementation must not
-    // keep the field of the implementation planned first: the query weight counts the field of every entry
-    let xType = Define.Object<obj>("X", [ Define.Field ("id", StringType, (fun _ _ -> "x")) ])
+let ``Query weight middleware adds only the weights of the fields of a deferred fragment`` () =
+    // A deferred fragment is no field: the field whose selection set holds it is resolved, and weighed, once
+    let xType =
+        Define.Object<obj>(
+            "X",
+            [
+                Define.Field ("id", StringType, (fun _ _ -> "x"))
+                Define.Field("heavy", StringType, (fun _ _ -> "x")).WithQueryWeight 2.0
+            ]
+        )
     let holderType =
         Define.Interface<obj>("Holder", [ Define.Field ("id", StringType); Define.Field ("child", xType) ])
     let holder (name : string) (weight : float) =
@@ -583,14 +604,9 @@ let ``Reused plans keep the deferred fragments of the field reusing them`` () =
         Schema (queryType, config = { SchemaConfig.Default with Types = [ holder "A" 1.0; holder "B" 5.0 ] })
     let executor = Executor (schema, [ Define.QueryWeightMiddleware (10.0, true) ])
     let result =
-        executor.AsyncExecute ("{ node { child { id ... @defer { id2: id } } } }", getMockInputContext)
+        executor.AsyncExecute ("{ node { child { id ... @defer { heavy } } } }", getMockInputContext, data = obj ())
         |> sync
-    // The weights of A's child and its deferred fragment, 1 + 1, then of B's child and its deferred fragment, 5 + 5,
-    // so the weight exceeds the threshold at 12
-    ensureRequestError result
-    <| fun errors ->
-        errors
-        |> List.map _.Message
-        |> equals [ "Query complexity exceeds maximum threshold. Please reduce query complexity and try again." ]
+    ensureDeferred result <| fun _ errors _ -> empty errors
+    // The weights of A's child, 1, and of B's child, 5, and those of the fields that the deferred fragments deliver, 2 each
     result.Metadata.TryFind<float> "queryWeight"
-    |> equals (ValueSome 12.0)
+    |> equals (ValueSome 10.0)

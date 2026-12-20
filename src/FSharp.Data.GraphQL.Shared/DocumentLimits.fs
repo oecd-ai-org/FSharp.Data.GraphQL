@@ -37,11 +37,12 @@ module DocumentLimitsDefaults =
     /// <para>
     /// The number of selections of a document does not bound the size of its plan. A field of an interface or a union is planned
     /// once for every object type it can be of, and the selections of a field that is selected under type conditions at several
-    /// levels are merged once for every combination of those conditions: their number doubles with every level.
+    /// levels are merged once for every combination of those conditions: their number doubles with every level. A fragment that is
+    /// read while planning counts as one more field, as fragments can be read many times and select nothing.
     /// </para>
     /// <para>
-    /// The deferred fragments that the variables of a request disable are merged into the selections that hold them while the
-    /// request is executed, which counts against a limit of its own, of the same size.
+    /// Applying the variables of a request to the plan merges the selections that stand under different conditions, and those of
+    /// the fragments that the variables do not defer, which counts against a limit of its own, of the same size.
     /// </para>
     /// </summary>
     [<Literal>]

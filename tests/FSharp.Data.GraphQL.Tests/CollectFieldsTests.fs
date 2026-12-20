@@ -151,6 +151,7 @@ let selectionsOfOneField : TheoryData<string, string> =
         struct ("{ pets { name } pets { home } }", """{"pets":[{"name":"Rex","home":"Kennel"},{"name":"Tom","home":"Sofa"}]}""")
         struct ("{ n: node { x } node { x } n: node { y } }", """{"n":{"x":11,"y":12},"node":{"x":11}}""")
         struct ("{ node { ...X } node { ...Y } } fragment X on Node { x } fragment Y on Node { y }", """{"node":{"x":11,"y":12}}""")
+        struct ("{ node { ...X } node { ...X y } } fragment X on Node { x }", """{"node":{"x":11,"y":12}}""")
     |]
 
 [<Theory>]
@@ -178,12 +179,25 @@ let nestedTypeConditions : TheoryData<string, string> =
         struct ("{ pets { ... on Pet { ... on Loud { volume } } } }", """{"pets":[{"volume":11},{}]}""")
         struct ("{ pets { ...D } } fragment D on Dog { ...P } fragment P on Pet { name }", """{"pets":[{"name":"Rex"},{}]}""")
         struct ("{ pets { home ... on Dog { ... { name } } } }", """{"pets":[{"home":"Kennel","name":"Rex"},{"home":"Sofa"}]}""")
+        struct ("{ pets { ... on Dog { ... on Pet { ... on Cat { name } } } } }", """{"pets":[{},{}]}""")
     |]
 
 [<Theory>]
 [<MemberData(nameof nestedTypeConditions)>]
 let ``A fragment selects only for the types that every fragment around it applies to`` (query : string) (expected : string) =
     Assert.Equal (expected, dataOf (execute query [||]))
+
+let sameFragmentUnderSeveralTypes : TheoryData<string> =
+    TheoryData<string> [|
+        "{ pets { ... on Dog { ...N } ... on Cat { ...N } } } fragment N on Pet { name }"
+        "{ pets { ... on Loud { ...N } ...N } } fragment N on Pet { name }"
+        "{ pets { ... on Cat { ...M } ...N } } fragment M on Pet { ...N } fragment N on Pet { name }"
+    |]
+
+[<Theory>]
+[<MemberData(nameof sameFragmentUnderSeveralTypes)>]
+let ``A fragment spread under several types selects for each of them`` (query : string) =
+    Assert.Equal ("""{"pets":[{"name":"Rex"},{"name":"Tom"}]}""", dataOf (execute query [||]))
 
 // @skip and @include at any level
 
@@ -254,6 +268,48 @@ let ``A field selected under several conditions is executed with the selections 
     =
     Assert.Equal (expected, dataOf (execute query [| struct ("a", a); struct ("b", b) |]))
 
+[<Theory>]
+[<InlineData("mutation { first: change @skip(if: true) { counted } second: change { counted } first: change { counted } }")>]
+[<InlineData("mutation ($skip: Boolean!) { first: change @skip(if: $skip) { counted } second: change { counted } first: change { counted } }")>]
+let ``An excluded selection of a field does not decide when the field is executed`` (query : string) =
+    calls <- 0
+
+    let data = dataOf (execute query [| struct ("skip", "true") |])
+
+    // The resolver of a mutation field is called right before the one of the field selected under it
+    Assert.Equal ("""{"second":{"counted":2},"first":{"counted":4}}""", data)
+
+[<Theory>]
+[<InlineData("{ x x @live @skip(if: true) }")>]
+[<InlineData("query ($skip: Boolean!) { x x @live @skip(if: $skip) }")>]
+let ``An excluded selection of a field does not make the field live`` (query : string) =
+    // The schema has no provider of live updates for the field, so it could not be executed as a live one
+    Assert.Equal ("""{"x":1}""", dataOf (execute query [| struct ("skip", "true") |]))
+
+[<Fact>]
+let ``A condition that an execution middleware gives to a field decides whether the field is executed`` () =
+    let excludeAliased =
+        ExecutorMiddleware (
+            execute =
+                fun _ ctx next ->
+                    let fields =
+                        ctx.ExecutionPlan.Fields
+                        |> List.map (fun field ->
+                            if field.Ast.Alias.IsSome then
+                                { field with Include = (fun _ -> Ok false) }
+                            else
+                                field
+                        )
+                    next { ctx with ExecutionPlan = { ctx.ExecutionPlan with Fields = fields } }
+        )
+    let executor = Executor<int>(Schema (nodeType, config = config), [ excludeAliased ])
+
+    let response =
+        executor.AsyncExecute ("{ x y aliased: y }", getMockInputContext, data = 0)
+        |> sync
+
+    Assert.Equal ("""{"x":1,"y":2}""", dataOf response)
+
 // Variables of @skip and @include
 
 [<Theory>]
@@ -292,25 +348,28 @@ let ``The variable of a directive is checked against the argument of the directi
 
     Assert.Equal ("""{"field":7}""", dataOf response)
 
-[<Fact>]
-let ``A root field whose directive gets null instead of its default value fails the request`` () =
-    match execute "query ($skip: Boolean = true) { x @skip(if: $skip) y }" [| struct ("skip", "null") |] with
+[<Theory>]
+[<InlineData("query ($skip: Boolean = true) { counted x @skip(if: $skip) }")>]
+[<InlineData("query ($skip: Boolean = true) { counted node { x @skip(if: $skip) } }")>]
+[<InlineData("query ($skip: Boolean = true) { counted nullableNode { ... @skip(if: $skip) { x ... @skip(if: $skip) { y } } } }")>]
+[<InlineData("query ($skip: Boolean = true) { counted node { ... @defer { x @skip(if: $skip) } } }")>]
+let ``A directive that gets null instead of the default value of its variable fails the request before it is executed`` (query : string) =
+    calls <- 0
+    let metadata = Metadata.Empty.Add ("key", "value")
+    let variables =
+        ImmutableDictionary<string, JsonElement>.Empty.Add ("skip", JsonDocument.Parse("null").RootElement)
+
+    let response =
+        executor.AsyncExecute (query, getMockInputContext, data = 0, variables = variables, meta = metadata)
+        |> sync
+
+    match response with
     | RequestError errors ->
         let error = Assert.Single errors
         Assert.Equal ("Argument 'if' of directive '@skip' must not be null, but variable '$skip' is null.", error.Message)
     | response -> fail $"Expected a request error, but got\n%A{response}"
-
-[<Fact>]
-let ``A nested field whose directive gets null instead of its default value fails the object that selects it`` () =
-    let query = "query ($skip: Boolean = true) { x nullableNode { ... @skip(if: $skip) { x y } } }"
-
-    match execute query [| struct ("skip", "null") |] with
-    | Direct (data, errors) ->
-        Assert.Equal ("""{"x":1,"nullableNode":null}""", toJson data)
-        let error = Assert.Single errors
-        Assert.Equal ("Argument 'if' of directive '@skip' must not be null, but variable '$skip' is null.", error.Message)
-        Assert.Equal (Include [ box "nullableNode" ], error.Path)
-    | response -> fail $"Expected a response with data and errors, but got\n%A{response}"
+    Assert.Equal (0, calls)
+    response.Metadata.TryFind<string> "key" |> equals (ValueSome "value")
 
 [<Theory>]
 [<InlineData("query ($skip: Boolean = true) { x y @skip(if: true) @include(if: $skip) }")>]
@@ -364,6 +423,68 @@ let ``A deferred fragment delivers only what no selection of its field selects d
 
     Assert.Equal ("""{"node":{"x":11}}""", data)
     Assert.Equal<string>([| """node {"y":12}""" |], payloads)
+
+let overlappingFragments : TheoryData<string, string[]> =
+    TheoryData<string, string[]> [|
+        // A field that the object selects is delivered with it, wherever else the field is selected
+        struct ("{ node { x ... @defer { x ... @defer { x y } } } }", [| """node {"y":12}""" |])
+        struct ("{ node { ... @defer { ...X y } ...X } } fragment X on Node { x }", [| """node {"y":12}""" |])
+        struct ("{ node { ... @defer { ...X @defer y } ...X } } fragment X on Node { x }", [| """node {"y":12}""" |])
+        // A field that a deferred fragment delivers is not delivered by the fragments nested in it
+        struct ("{ node { x ... @defer { y ... @defer { y nodes { x } } } } }", [| """node {"nodes":[{"x":21},{"x":31}]}"""; """node {"y":12}""" |])
+    |]
+
+[<Theory>]
+[<MemberData(nameof overlappingFragments)>]
+let ``A field is delivered with the first delivery that selects it`` (query : string) (expected : string[]) =
+    let struct (data, payloads) = deliveriesOf (execute query [||])
+
+    Assert.Equal ("""{"node":{"x":11}}""", data)
+    Assert.Equal<string>(expected, payloads)
+
+[<Theory>]
+[<InlineData("{ node { ...C } node { ...C } } fragment C on Node { ... @defer { counted } }")>]
+[<InlineData("{ node { ...C @defer } node { ...C @defer } } fragment C on Node { counted }")>]
+[<InlineData("{ node { ...C @defer ... @defer { x ...C @defer } ... @defer { y ...C @defer } } } fragment C on Node { counted }")>]
+[<InlineData("query ($a: Boolean!, $b: Boolean!) { node { ...C @include(if: $a) ...C @include(if: $b) } } fragment C on Node { ... @defer { counted } }")>]
+[<InlineData("query ($a: Boolean!, $b: Boolean!) { node { ...C @defer(if: $a) ...C @defer(if: $b) } } fragment C on Node { counted }")>]
+let ``A deferred fragment that an object holds several times is resolved and delivered once`` (query : string) =
+    calls <- 0
+
+    let struct (data, payloads) =
+        deliveriesOf (execute query [| struct ("a", "true"); struct ("b", "true") |])
+
+    Assert.Equal ("""{"node":{}}""", data)
+    Assert.Single (payloads |> Seq.filter _.Contains("counted", StringComparison.Ordinal))
+    |> equals """node {"counted":1}"""
+    Assert.Equal (1, calls)
+
+[<Theory>]
+[<InlineData("true", "false")>]
+[<InlineData("false", "true")>]
+[<InlineData("false", "false")>]
+let ``A fragment that some spread does not defer is delivered with its object`` (a : string) (b : string) =
+    let query =
+        "query ($a: Boolean!, $b: Boolean!) { node { ...X @defer(if: $a) ...X @defer(if: $b) } } fragment X on Node { x }"
+
+    Assert.Equal ("""{"node":{"x":11}}""", dataOf (execute query [| struct ("a", a); struct ("b", b) |]))
+
+[<Theory>]
+[<InlineData("{ node { x @skip(if: true) ... @defer { x } } }")>]
+[<InlineData("query ($skip: Boolean!) { node { x @skip(if: $skip) ... @defer { x } } }")>]
+[<InlineData("query ($skip: Boolean!) { node { ...X @skip(if: $skip) ...X @defer } } fragment X on Node { x }")>]
+let ``A deferred fragment delivers a field whose direct selection is excluded`` (query : string) =
+    let struct (data, payloads) = deliveriesOf (execute query [| struct ("skip", "true") |])
+
+    Assert.Equal ("""{"node":{}}""", data)
+    Assert.Equal<string>([| """node {"x":11}""" |], payloads)
+
+[<Theory>]
+[<InlineData("{ node { node { x } ... @defer @skip(if: true) { node { y } } } }")>]
+[<InlineData("query ($skip: Boolean!) { node { node { x } ... @defer @skip(if: $skip) { node { y } } } }")>]
+[<InlineData("query ($skip: Boolean!) { node { node { x } ... @defer { node { y @skip(if: $skip) } } } }")>]
+let ``What an excluded part of a deferred fragment selects under a field of the object is not executed`` (query : string) =
+    Assert.Equal ("""{"node":{"node":{"x":21}}}""", dataOf (execute query [| struct ("skip", "true") |]))
 
 [<Fact>]
 let ``An excluded field of a deferred fragment is not delivered`` () =

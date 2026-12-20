@@ -3,11 +3,9 @@
 module FSharp.Data.GraphQL.Execution
 
 open System
-open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Collections.Immutable
 open System.Diagnostics
-open System.Runtime.CompilerServices
 open System.Text.Json
 open System.Threading
 open FSharp.Control.Reactive
@@ -368,92 +366,11 @@ let private deferredFragmentEvents
     | ValueSome _ -> AnnouncedEvents.announced (DeferredFragmentPending (fragmentPath, label, fragmentId)) events
     | ValueNone -> events
 
-/// <summary>
-/// The selection sets of one request with its variables applied, by the fields of the selection set, compared by reference.
-/// </summary>
-[<Sealed>]
-type internal RequestSelectionSets () =
-    // Lazy values, because the dictionary may run its factory on several threads that miss at the same time and keeps
-    // only one of the values they make: the merge must run when the value that was kept is forced, which runs it once
-    let selected = ConcurrentDictionary<ExecutionInfo list, Lazy<Result<ExecutionInfo list, IGQLError list>>> (HashIdentity.Reference)
-
-    /// The number of fields that all the selection sets with inlined fragments of the request may hold together
-    member val Budget = Planning.PlanBudget DocumentLimitsDefaults.MaxPlannedFields
-
-    /// <summary>
-    /// The fields selected by <paramref name="selectFields"/>, which runs once for the same fields, even when several
-    /// threads ask for them at the same time.
-    /// </summary>
-    member _.GetOrSelect (fields : ExecutionInfo list, selectFields : ExecutionInfo list -> Result<ExecutionInfo list, IGQLError list>) =
-        selected.GetOrAdd(fields, fun fields -> lazy (selectFields fields)).Value
-
-/// <summary>
-/// The selection sets of each request with its variables applied.
-/// </summary>
-/// <remarks>
-/// Every object of a list resolves the same selection set, and applying the variables to it for each of them would merge the
-/// fields of the inlined fragments once per object: the time would grow with the number of objects times the size of the
-/// fragments. The table holds the selection sets for as long as the execution context of the request is alive.
-/// </remarks>
-let private requestSelectionSets = ConditionalWeakTable<ExecutionContext, RequestSelectionSets> ()
-
-/// <summary>
-/// The fields that their <c>@skip</c> and <c>@include</c> directives include, or the errors of the directives that cannot be
-/// evaluated with the variables.
-/// </summary>
-let private includeFields (variables : ImmutableDictionary<string, obj>) (fields : ExecutionInfo list) : Result<ExecutionInfo list, IGQLError list> =
-    // The fields of a fragment share its includer, which is evaluated once for all of them, and reports an error once
-    let evaluated = Dictionary<Includer, bool> (HashIdentity.Reference)
-    let errors = ResizeArray<IGQLError> ()
-    let isIncluded (field : ExecutionInfo) =
-        match evaluated.TryGetValue field.Include with
-        | true, isIncluded -> isIncluded
-        | false, _ ->
-            let isIncluded =
-                match field.Include variables with
-                | Ok isIncluded -> isIncluded
-                | Error errs ->
-                    errors.AddRange errs
-                    false
-            evaluated.Add (field.Include, isIncluded)
-            isIncluded
-    let included = fields |> List.filter isIncluded
-    if errors.Count = 0 then Ok included else Error (List.ofSeq errors)
-
-/// <summary>
-/// The selection set with the variables of the request applied: without the fields and the deferred fragments that
-/// <c>@skip</c> or <c>@include</c> excludes, and with the fields of every fragment that <c>@defer</c> does not defer, because
-/// its <c>if</c> argument is <see langword="false"/>, merged into the selection as if the directive were absent.
-/// </summary>
-let private selectFields (ctx : ExecutionContext) (fields : ExecutionInfo list) : Result<ExecutionInfo list, IGQLError list> =
-    let isDisabled (fragment : ExecutionInfo) =
-        match fragment.Kind with
-        | ResolveDeferredFragment (_, _, enabled, _) ->
-            enabled ctx.Variables = Ok false
-            && fragment.Include ctx.Variables <> Ok false
-        | _ -> false
-    let dependsOnVariables (field : ExecutionInfo) =
-        not (obj.ReferenceEquals (field.Include, Planning.alwaysIncluded))
-        || isDisabled field
-    if not (fields |> List.exists dependsOnVariables) then
-        Ok fields
-    else
-        let selectionSets = requestSelectionSets.GetValue (ctx, fun _ -> RequestSelectionSets ())
-        selectionSets.GetOrSelect (
-            fields,
-            Planning.inlineDeferredFragments selectionSets.Budget isDisabled
-            >> includeFields ctx.Variables
-        )
-
-/// The root fields that a deferred fragment at the operation's root selects with the variables of the request, those of the
-/// fragments nested in it included.
-let rec private rootFieldsOfFragment (variables : ImmutableDictionary<string, obj>) (info : ExecutionInfo) =
-    if info.Include variables = Ok false then
-        Seq.empty
-    else
-        match info.Kind with
-        | ResolveDeferredFragment (_, _, _, fragmentFields) -> fragmentFields |> Seq.collect (rootFieldsOfFragment variables)
-        | _ -> Seq.singleton info
+/// The root fields that a deferred fragment at the operation's root selects, those of the fragments nested in it included.
+let rec private rootFieldsOfFragment (info : ExecutionInfo) =
+    match info.Kind with
+    | ResolveDeferredFragment (_, _, _, fragmentFields) -> fragmentFields |> Seq.collect rootFieldsOfFragment
+    | _ -> Seq.singleton info
 
 /// The results of the fields merged together in the order of the fields: their data, their deferred parts and their
 /// errors, or the errors of every field that failed.
@@ -946,29 +863,6 @@ and executeObjectFields
     (ctx : ResolveFieldContext)
     (path : FieldPath)
     (value : obj)
-    : AsyncVal<ResolverResult<KeyValuePair<string, obj>>>
-    =
-    let selected =
-        try
-            selectFields ctx.Context fields
-            |> Result.mapError (List.map (GQLProblemDetails.OfFieldExecutionError (normalizeErrorPath path)))
-        with :? Planning.PlanTooLargeException as ex ->
-            // Returned as the error of these fields: when they are those of a deferred fragment, an exception would fail
-            // the object that holds the fragment as well, although its own fields are resolved already
-            Error (resolverError path ctx ex)
-    match selected with
-    | Ok fields -> executeSelectedFields fields objName objDef inputContext ctx path value
-    | Error errs -> raiseErrors errs
-
-/// <summary>Executes the fields of an object that <see cref="selectFields"/> leaves with the variables of the request.</summary>
-and private executeSelectedFields
-    (fields : ExecutionInfo list)
-    (objName : string)
-    (objDef : ObjectDef)
-    (inputContext : InputExecutionContextProvider)
-    (ctx : ResolveFieldContext)
-    (path : FieldPath)
-    (value : obj)
     : AsyncVal<ResolverResult<KeyValuePair<string, obj>>> = asyncVal {
     let executeField field =
         let argDefs = ctx.Context.FieldExecuteMap.GetArgs (objDef.Name, field.Definition.Name)
@@ -1122,7 +1016,7 @@ let private executeQueryOrMutation
         // the fragment coerces them again when it executes, since it resolves its fields as any object's
         let fragmentCoercionErrors =
             deferredFragments
-            |> Seq.collect (snd >> rootFieldsOfFragment ctx.Variables)
+            |> Seq.collect (snd >> rootFieldsOfFragment)
             |> Seq.collect (fun info ->
                 let argDefs = ctx.FieldExecuteMap.GetArgs (ctx.ExecutionPlan.RootDef.Name, info.Definition.Name)
                 match getArgumentValues argDefs info.Ast.Arguments ctx.GetInputContext ctx.Variables with
@@ -1351,8 +1245,21 @@ let internal coerceVariables
 
 #nowarn "0046"
 
-let internal executeOperation (ctx : ExecutionContext) : AsyncVal<GQLExecutionResult> =
-    match selectFields ctx ctx.ExecutionPlan.Fields with
+/// <summary>
+/// Executes the operation of the context.
+/// </summary>
+/// <param name="appliedFields">
+/// The fields of the operation with the variables of the request applied, as the execution middlewares got them.
+/// </param>
+/// <param name="ctx">The execution context that the middlewares passed on.</param>
+let internal executeOperation (appliedFields : ExecutionInfo list) (ctx : ExecutionContext) : AsyncVal<GQLExecutionResult> =
+    // A middleware may have put fields with conditions of their own into the plan
+    let selected =
+        if obj.ReferenceEquals (ctx.ExecutionPlan.Fields, appliedFields) then
+            Ok appliedFields
+        else
+            Planning.applyVariables ctx.Variables ctx.ExecutionPlan.Fields
+    match selected with
     | Error errs -> asyncVal { return GQLExecutionResult.Error (ctx.ExecutionPlan.DocumentId, errs, ctx.Metadata) }
     | Ok fields ->
 

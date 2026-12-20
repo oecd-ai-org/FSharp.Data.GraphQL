@@ -1888,6 +1888,26 @@ let ``Query weight: An infinite weight of a leaf field is within an infinite thr
     |> equals (ValueSome infinity)
 
 [<Fact>]
+let ``Query weight: A field selected under several conditions is weighed once, and an excluded field is not weighed`` () =
+    let query =
+        parse
+            """query ($a: Boolean!, $b: Boolean!) {
+                A (id : 1) {
+                    subjects @include(if: $a) { ... on A { id } }
+                    subjects @include(if: $b) { ... on B { id } }
+                    excluded : subjects @skip(if: $a) { ... on A { id } }
+                }
+            }"""
+    let isTrue = JsonDocument.Parse("true").RootElement
+    let variables = ImmutableDictionary<string, JsonElement>.Empty.Add("a", isTrue).Add ("b", isTrue)
+
+    let result = executeWithVariables (query, variables)
+
+    ensureDirect result <| fun _ errors -> empty errors
+    result.Metadata.TryFind<float>("queryWeight")
+    |> equals (ValueSome 1.0)
+
+[<Fact>]
 let ``Object list filter: Must not read a filter argument of another type as an object list filter`` () =
     // The middleware defines the filter argument for the list fields of A and B only, and the list field Names has an
     // argument of its own, which is a string and is named filter too

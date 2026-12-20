@@ -21,12 +21,13 @@ type internal QueryWeightMiddleware (threshold : float, reportToMetadata : bool)
         =
         let measureThreshold (threshold : float) (fields : ExecutionInfo list) =
             let getWeight f =
-                if f.ParentDef = upcast ctx.ExecutionPlan.RootDef then
-                    0.0
-                else
-                    match f.Definition.Metadata.TryFind<float>("queryWeight") with
-                    | ValueSome w -> w
-                    | ValueNone -> 0.0
+                match f.Kind with
+                // A deferred fragment is no field, and the fields that it delivers have weights of their own
+                | ResolveDeferredFragment _ -> 0.0
+                | _ when f.ParentDef = upcast ctx.ExecutionPlan.RootDef -> 0.0
+                | _ ->
+                    f.Definition.Metadata.TryFind<float>("queryWeight")
+                    |> ValueOption.defaultValue 0.0
             // The weights are added field by field in selection order, the weights of every possible type of an
             // abstract field included, and the plan is rejected as soon as the sum exceeds the threshold.
             //
@@ -322,9 +323,6 @@ type internal ObjectListFilterMiddleware<'ObjectType, 'ListType> (reportToMetada
         and collectFieldFilters (parent : SelectionPath) (owner : string) (field : ExecutionInfo) =
             // A deferred fragment is no field of the document: only the other plans have an AST to take a name from
             match field.Kind with
-            // A field or a fragment that `@skip` or `@include` excludes filters nothing. The includer is asked before a walk is
-            // recorded, as fields that are included differently share a plan
-            | _ when field.Include ctx.Variables = Ok false -> Ok ()
             | SelectFields _
             | ResolveAbstraction _ ->
                 let path = parent.Child field.Ast.AliasOrName
