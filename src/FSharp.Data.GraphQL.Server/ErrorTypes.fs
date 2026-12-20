@@ -81,6 +81,10 @@ type internal CoercionErrorWrapper = {
 
         member this.Message = this.InnerError.Message
 
+    interface IGQLWrapperError with
+
+        member this.InnerError = this.InnerError
+
     interface IGQLErrorExtensions with
 
         member this.Extensions =
