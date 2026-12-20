@@ -19,19 +19,41 @@ open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Types.Patterns
 open FSharp.Data.GraphQL.Validation
 
-/// The defaults of the structures that stood for nothing so far, by the type. Each is boxed once, as a list may have a null for
-/// every item, and a boxed structure can be shared because it is copied out of the box.
-let private structureDefaults = ConcurrentDictionary<Type, objnull> ()
+/// The functions that give the value that a structure has for nothing, by the type of the structure.
+let private structureNothings = ConcurrentDictionary<Type, unit -> objnull> ()
+
+/// Gives what a reference type has for nothing, which is null, as `None` is for an option.
+let private noReference : unit -> objnull = fun () -> null
+
+/// <summary>
+/// Creates the function that gives the value that a structure has for nothing, which is <c>ValueNone</c> for a value option and
+/// <c>Skip</c> for a skippable value.
+/// </summary>
+/// <remarks>
+/// A structure that has no constructor of its own, such as those two, is zeroed, so the one box of its default can stand for
+/// all the nothings: a list may have a null for every item, and a boxed structure is copied when it is unboxed. The constructor
+/// of a structure may build a state that the values must not share, such as a list, so it runs for each nothing. It runs when a
+/// nothing is needed, and not earlier, as a constructor may fail, while a type whose values are always given never needs one.
+/// </remarks>
+let private createStructureNothing (t : Type) : unit -> objnull =
+    match t.GetConstructor Type.EmptyTypes with
+    | null ->
+        let nothing = Activator.CreateInstance t
+        fun () -> nothing
+    | _ -> fun () -> Activator.CreateInstance t
+
+/// Gets the function that gives the value that a type has for nothing: null for a reference type, and the default of a structure.
+let private getNothingFactory (t : Type) : unit -> objnull =
+    if not t.IsValueType then
+        noReference
+    else
+        match structureNothings.TryGetValue t with
+        | true, create -> create
+        | false, _ -> structureNothings.GetOrAdd (t, createStructureNothing t)
 
 /// The value that a type has for nothing: null for a reference type, which is `None` for an option, and the default of a
 /// structure, which is `ValueNone` for a value option and `Skip` for a skippable value.
-let private getNothing (t : Type) : objnull =
-    if not t.IsValueType then
-        null
-    else
-        match structureDefaults.TryGetValue t with
-        | true, value -> value
-        | false, _ -> structureDefaults.GetOrAdd (t, Activator.CreateInstance t)
+let private getNothing (t : Type) : objnull = getNothingFactory t ()
 
 /// <summary>
 /// The conversions between the values of a type and the options of them, for a type that is known at run time only.
@@ -172,9 +194,9 @@ let private createSkippableWrapper (parameterType : Type) : objnull -> objnull =
         // A parameter that is not optional has no value for a null, so the field is skipped then. It is skipped for the default of
         // a structure as well, since a structure such as a validated string has it when there is no value. This does not tell
         // the default from an explicit 0 or false
-        let defaultValue = getNothing valueType
+        let nothing = getNothingFactory valueType
         fun value ->
-            if value = null || value = defaultValue then
+            if value = null || value = nothing () then
                 skip
             else
                 ``include`` (normalizeOptional valueType value)
@@ -456,8 +478,10 @@ let rec internal compileByType
                 ctor.GetParameters ()
                 |> Array.fold
                     (fun (allParameters : _ ResizeArray) param ->
-                        // What the constructor gets when the object has no value for the parameter
-                        let nothing = getNothing param.ParameterType
+                        // Gives what the constructor gets when the object has no value for the parameter. It is a function, since the
+                        // constructor of a structure may fail or build a state, so it runs when a value is omitted and not when the
+                        // schema is compiled: a mandatory parameter never needs it
+                        let nothing = getNothingFactory param.ParameterType
                         match
                             objDef.Fields
                             // TODO: Improve parameter name matching logic
@@ -593,15 +617,15 @@ let rec internal compileByType
                         match field with
                         | ValueSome field ->
                             match Map.vtryFind field.Name props with
-                            | ValueNone when field.IsSkippable -> Ok nothing
+                            | ValueNone when field.IsSkippable -> Ok (nothing ())
                             | ValueNone ->
                                 match field.DefaultValue with
                                 | ValueSome defaultValue -> createArgument field convertCollection wrap (Ok defaultValue)
-                                | ValueNone -> Ok nothing
+                                | ValueNone -> Ok (nothing ())
                             | ValueSome prop ->
                                 let value = coerceFieldLiteral getInputContext field prop variables
                                 createArgument field convertCollection wrap value
-                        | ValueNone -> Ok nothing
+                        | ValueNone -> Ok (nothing ())
                     )
 
                 let! args = argResults |> splitSeqErrorsList
@@ -622,11 +646,11 @@ let rec internal compileByType
                             parametersMap
                             |> Seq.map (fun struct (field, nothing, convertCollection, wrap) ->
                                 match field with
-                                | ValueSome field when field.IsSkippable && not (objectFields.ContainsKey field.Name) -> Ok nothing
+                                | ValueSome field when field.IsSkippable && not (objectFields.ContainsKey field.Name) -> Ok (nothing ())
                                 | ValueSome field ->
                                     let value = field.ExecuteInput getInputContext (VariableName field.Name) objectFields
                                     createArgument field convertCollection wrap value
-                                | ValueNone -> Ok nothing
+                                | ValueNone -> Ok (nothing ())
                             )
 
                         let! args = argResults |> splitSeqErrorsList
