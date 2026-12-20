@@ -5,6 +5,7 @@ namespace FSharp.Data.GraphQL.Validation
 
 open System
 open System.Collections.Generic
+open System.Text.Json.Serialization
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Ast
 open FSharp.Data.GraphQL.Extensions
@@ -365,34 +366,83 @@ module Ast =
     let private selectedField (selection : SelectionInfo) =
         struct (selection.Field, selection.FragmentOrParentType.Name, selection.FragmentType.IsSome)
 
+    /// The rest of the path after the prefix, when the path starts with it
+    let rec private tryRemovePrefix (prefix : obj list) (path : obj list) =
+        match prefix, path with
+        | [], rest -> ValueSome rest
+        | expected :: prefixRest, actual :: pathRest when Object.Equals (expected, actual) -> tryRemovePrefix prefixRest pathRest
+        | _ -> ValueNone
+
     /// <summary>
-    /// Makes a check of a selected field run only once for a field that passes it.
+    /// The result of a check that was made for the selection at the first path, as it is for the selection of the same field at
+    /// the second path: the path of an error that starts with the first path starts with the second one instead.
+    /// </summary>
+    /// <remarks>
+    /// The paths of the errors lead from the root of the document, and those of the selections lead to it. An error that is
+    /// about a field inside the selection has the path of the selection at its start, so it moves with it.
+    /// </remarks>
+    let private moveResult (from : FieldPath) (target : FieldPath) (result : ValidationResult<GQLProblemDetails>) =
+        match result with
+        | Success -> Success
+        | ValidationError errors ->
+            let fromPath = List.rev from
+            ValidationError (
+                errors
+                |> List.map (fun error ->
+                    match error.Path with
+                    | Include path ->
+                        match tryRemovePrefix fromPath path with
+                        // A new error, as the extensions of an error are not for sharing
+                        | ValueSome rest -> AstError.Create (error.Message, [ yield! List.rev rest; yield! target ])
+                        | ValueNone -> error
+                    | Skip -> error
+                )
+            )
+
+    /// <summary>
+    /// The results of a check, by what the check was made for, along with the path of the selection that it was made for.
     /// </summary>
     /// <remarks>
     /// <para>
-    /// A fragment brings its fields into every selection set that spreads it, so checking each selection costs the number of
-    /// spreads times the size of a field, such as that of its arguments, and the document limits do not bound that product.
+    /// A check of a selection that was made already gives its result again for the selection at another path, which is all
+    /// that the selections of a field on one type differ in, without making the check once more. The result of a failure
+    /// is remembered as well as that of a success: the error limit stops validation after a hundred errors, yet each of those
+    /// would cost a scan of the field, such as one of its arguments.
     /// </para>
     /// <para>
-    /// The selections of a field on one type pass or fail alike and differ only in the path, which a failure reports, so
-    /// a failing field is checked wherever it is selected.
+    /// The result is moved to the path of the selection with <see cref="moveResult"/>, so each selection reports its own errors.
     /// </para>
+    /// </remarks>
+    type private RememberedResults<'Key> (comparer : IEqualityComparer<'Key>) =
+        let results = Dictionary<'Key, struct (FieldPath * ValidationResult<GQLProblemDetails>)> (comparer)
+
+        /// <summary>
+        /// The result of the check for the selection at the path: the remembered one if the check was made for the key,
+        /// and the one that the check gives otherwise.
+        /// </summary>
+        member _.GetOrCheck (key : 'Key, path : FieldPath, check : 'Argument -> ValidationResult<GQLProblemDetails>, argument : 'Argument) =
+            match results.TryGetValue key with
+            | true, struct (rememberedPath, result) -> moveResult rememberedPath path result
+            | false, _ ->
+                let result = check argument
+                results[key] <- struct (path, result)
+                result
+
+    /// <summary>
+    /// Makes a check of a selected field run only once for a field, however many selections it has.
+    /// </summary>
+    /// <remarks>
+    /// A fragment brings its fields into every selection set that spreads it, so checking each selection costs the number of
+    /// spreads times the size of a field, such as that of its arguments, and the document limits do not bound that product. The
+    /// selections of a field on one type pass or fail alike and differ only in the path that a failure reports.
     /// </remarks>
     let private checkOncePerField (ctx : ValidationContext) (check : SelectionInfo -> ValidationResult<GQLProblemDetails>) =
         if ctx.InlinableFragments.Count = 0 then
             // Only a spread brings a field into another selection set, so without fragments there is nothing to remember
             check
         else
-            let passedFields = HashSet<struct (Field * string * bool)> (selectedFieldComparer)
-            fun (selection : SelectionInfo) ->
-                let field = selectedField selection
-                if passedFields.Contains field then
-                    Success
-                else
-                    let result = check selection
-                    if result.IsSuccess then
-                        passedFields.Add field |> ignore
-                    result
+            let remembered = RememberedResults<struct (Field * string * bool)> (selectedFieldComparer)
+            fun (selection : SelectionInfo) -> remembered.GetOrCheck (selectedField selection, selection.Path, check, selection)
 
     let private onAllSelections (ctx : ValidationContext) (onSelection : SelectionInfo -> ValidationResult<GQLProblemDetails>) =
         let check = checkOncePerField ctx onSelection
@@ -947,12 +997,12 @@ module Ast =
         applicableTypes.Count > 0
 
     /// <summary>
-    /// The pairs of selections that have passed the two checks of the field selection merging rule.
+    /// The results of comparing the pairs of selections for the two checks of the field selection merging rule.
     /// </summary>
     /// <remarks>
     /// Fragment spreads inline one field many times, so without this the same pairs are compared again on every path that
-    /// leads to them, which grows exponentially with the nesting of the spreads. Only success is remembered, as a failure
-    /// reports the path, and failures are bounded by the error limit.
+    /// leads to them, which grows exponentially with the nesting of the spreads. A failing pair is remembered as well as a
+    /// passing one, and reports the path of the pair that is compared.
     /// </remarks>
     type private ComparedPairs () =
         let ids = Dictionary<struct (Field * string * bool), int> (selectedFieldComparer)
@@ -966,18 +1016,11 @@ module Ast =
                 ids[field] <- id
                 id
 
-        member val Shapes = HashSet<struct (int * int)> ()
-        member val Merges = HashSet<struct (int * int)> ()
+        member val Shapes = RememberedResults<struct (int * int)> (EqualityComparer.Default)
+        member val Merges = RememberedResults<struct (int * int)> (EqualityComparer.Default)
 
-        member _.Check (passed : HashSet<struct (int * int)>, fieldA : SelectionInfo, fieldB : SelectionInfo, check) =
-            let pair = struct (idOf fieldA, idOf fieldB)
-            if passed.Contains pair then
-                Success
-            else
-                let result : ValidationResult<GQLProblemDetails> = check ()
-                if result.IsSuccess then
-                    passed.Add pair |> ignore
-                result
+        member _.Check (remembered : RememberedResults<struct (int * int)>, fieldA : SelectionInfo, fieldB : SelectionInfo, check) =
+            remembered.GetOrCheck (struct (idOf fieldA, idOf fieldB), fieldA.Path, check, ())
 
     let rec private sameResponseShape (compared : ComparedPairs) (fieldA : SelectionInfo, fieldB : SelectionInfo) =
         compared.Check (

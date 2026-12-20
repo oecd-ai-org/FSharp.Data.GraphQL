@@ -41,6 +41,18 @@ let ``Validation reports a failing field for every selection of it`` () =
     |]
 
 [<Fact>]
+let ``Validation reports a failing field of a fragment under the path of every selection of it`` () =
+    // The fragment is spread at two different paths, and by two operations
+    validate "query A { me { ...F } friend: me { ...F } } query B { me { ...F } } fragment F on User { zz }"
+    |> errorsWithPaths
+    |> equals [|
+        struct ("Field 'zz' is not defined in schema type 'User'.", [ "F"; "zz" ])
+        struct ("Field 'zz' is not defined in schema type 'User'.", [ "A"; "me"; "zz" ])
+        struct ("Field 'zz' is not defined in schema type 'User'.", [ "A"; "friend"; "zz" ])
+        struct ("Field 'zz' is not defined in schema type 'User'.", [ "B"; "me"; "zz" ])
+    |]
+
+[<Fact>]
 let ``Validation checks a field that a document built in code reuses on another type`` () =
     // The fragment makes validation remember the fields that pass a check, which it does not do without fragments
     let document =
@@ -53,6 +65,29 @@ let ``Validation checks a field that a document built in code reuses on another 
     validateDocument introspectionSchema document
     |> errorMessages
     |> equals [ "Field 'id' is not defined in schema type 'Query'." ]
+
+[<Fact>]
+let ``Validation checks a failing field once however many spreads select it`` () =
+    // Only the last argument is unknown, so each check of the field goes through all the others
+    let arguments = String.Join (", ", Seq.replicate 50_000 "x: []")
+    let spreads = String.Join (" ", Seq.replicate 100 "...F")
+    let document = Parser.parse $"{{ %s{spreads} }} fragment F on Query {{ list(%s{arguments}, unknown: 1) }}"
+    let struct (errors, allocated) =
+        runIsolated (fun () ->
+            allocatedBy (fun () ->
+                validateDocument introspectionSchema document
+                |> errorsWithPaths
+            )
+        )
+    // The definition of the fragment is validated first, then each of the spreads gets the same error under its own path
+    let unknownArgument = "Field 'list' of type 'Query' does not have an input named 'unknown' in its definition."
+    errors
+    |> equals [|
+        struct (unknownArgument, [ "F"; "list" ])
+        yield! Array.replicate (DocumentLimitsDefaults.MaxValidationErrors - 1) (struct (unknownArgument, [ "list" ]))
+        struct ("Too many validation errors, error limit reached. Validation aborted.", [])
+    |]
+    Assert.InRange (allocated, 0L, allocationBudget)
 
 [<Fact>]
 let ``Field merging compares the same pair of fields once however many spreads lead to it`` () =
