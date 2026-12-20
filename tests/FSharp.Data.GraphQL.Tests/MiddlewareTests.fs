@@ -2020,7 +2020,5 @@ let ``Object list filter: Must not return the filters of excluded deferred fragm
         }"""
     let result = execute query
     ensureDeferred result <| fun _ errors _ -> empty errors
-    let filters =
-        result.Metadata.TryFind<ObjectListFilters>("filters")
-        |> wantValueSome
-    filters.Count |> equals 1
+    reportedFilters result
+    |> equals [ struct ([ "B"; "third" ], Equals ({ FieldName = "id"; Value = 6L }, null)) ]
