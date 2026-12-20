@@ -82,76 +82,66 @@ let private objectInfo (ctx: PlanningContext) (parentDef: ObjectDef) field inclu
         Debug.Fail "Must be prevented by validation"
         raise (MalformedGQLQueryException $"No field '%s{field.Name}' was defined in object definition '%s{parentDef.Name}'")
 
-let rec private abstractionInfo (ctx : PlanningContext) (parentDef : AbstractDef) field typeCondition includer =
-    let objDefs = ctx.Schema.GetPossibleTypes parentDef
-    match typeCondition with
-    | ValueNone ->
-        objDefs
-        |> Array.choose (fun objDef ->
-            match tryFindDef ctx.Schema objDef field with
-            | Some fdef ->
-                let data =
-                    { Identifier = field.AliasOrName
-                      ParentDef = parentDef :?> OutputDef
-                      ReturnDef = fdef.TypeDef
-                      Definition = fdef
-                      Ast = field
-                      Kind = ResolveAbstraction Map.empty
-                      Include = includer
-                      IsNullable = false }
-                Some (objDef.Name, data)
-            | None -> None)
-        |> Map.ofArray
-    | ValueSome typeName ->
-        match objDefs |> Array.tryFind (fun o -> o.Name = typeName) with
-        | Some objDef ->
-            match tryFindDef ctx.Schema objDef field with
-            | Some fdef ->
-                let data =
-                    { Identifier = field.AliasOrName
-                      ParentDef = parentDef  :?> OutputDef
-                      ReturnDef = fdef.TypeDef
-                      Definition = fdef
-                      Ast = field
-                      Kind = ResolveAbstraction Map.empty
-                      Include = includer
-                      IsNullable = false }
-                Map.ofList [ objDef.Name, data ]
-            | None -> Map.empty
-        | None ->
-            match ctx.Schema.TryFindType typeName with
-            | ValueSome (Abstract abstractDef) ->
-                abstractionInfo ctx abstractDef field ValueNone includer
-            | _ ->
-                // Type condition doesn't match any possible types of the abstract type.
-                // This is valid and should return an empty map (no fields for this type condition).
-                Map.empty
+/// The plan of the field selected on a value of an abstract type, for the values of the object type, when that type has the field
+let private abstractionInfo (ctx : PlanningContext) (parentDef : OutputDef) (objectDef : ObjectDef) (field : Field) (includer : Includer) =
+    tryFindDef ctx.Schema objectDef field
+    |> Option.map (fun definition ->
+        { Identifier = field.AliasOrName
+          ParentDef = parentDef
+          ReturnDef = definition.TypeDef
+          Definition = definition
+          Ast = field
+          Kind = ResolveAbstraction Map.empty
+          Include = includer
+          IsNullable = false }
+    )
 
-let private directiveIncluder (directive: Directive) : Includer =
+/// <summary>
+/// The includer of a selection that neither has nor inherits a <c>@skip</c> or an <c>@include</c>, always the same instance, so
+/// that such a selection is recognized by reference.
+/// </summary>
+let internal alwaysIncluded : Includer =
+    // A lambda on its own would be compiled into a method, and every use of it would make another instance
+    let includer : Includer = fun _ -> Ok true
+    includer
+
+/// <summary>The includer of a selection that a literal <c>@skip(if: true)</c> or <c>@include(if: false)</c> excludes.</summary>
+let private neverIncluded : Includer =
+    let includer : Includer = fun _ -> Ok false
+    includer
+
+/// <summary>
+/// The value of the <c>if</c> argument of a <c>@skip</c> or <c>@include</c> directive given by a variable.
+/// </summary>
+/// <remarks>
+/// The variable can be <see langword="null"/> although the argument cannot: validation allows a nullable variable there when
+/// it has a default value, and a request may still pass <see langword="null"/> for it.
+/// </remarks>
+let private conditionOfVariable (directiveName : string) (variableName : string) : Includer =
     fun variables ->
-        match directive.If.Value with
-        | VariableName vname -> Ok <| downcast variables.[vname]
-        | other -> coerceBoolInput (InlineConstant other)
+        match variables.TryGetValue variableName with
+        | true, (:? bool as value) -> Ok value
+        | _ ->
+            let error = {
+                CoercionError.InputSource = Unknown
+                Message = $"Argument 'if' of directive '@%s{directiveName}' must not be null, but variable '$%s{variableName}' is null."
+                ErrorKind = InputCoercion
+                Path = []
+                FieldErrorDetails = ValueNone
+            }
+            Error [ error :> IGQLError ]
 
-let private incl: Includer = fun _ -> Ok true
-let private excl: Includer = fun _ -> Ok false
-let private getIncluder (directives: Directive list) parentIncluder : Includer =
-    directives
-    |> List.fold (fun acc directive ->
-        match directive.Name with
-        | "skip" ->
-            fun vars -> result {
-                let! accValue = acc vars
-                let! skipValue = directiveIncluder directive vars
-                return accValue && not(skipValue)
-            }
-        | "include" ->
-            fun vars -> result {
-                let! accValue = acc vars
-                let! includeValue = directiveIncluder directive vars
-                return accValue && includeValue
-            }
-        | _ -> acc) parentIncluder
+/// Includes a field that any of the includers includes
+let private includeAny (includers : Includer[]) : Includer =
+    fun variables ->
+        let rec includeFrom index =
+            if index = includers.Length then
+                Ok false
+            else
+                match includers[index] variables with
+                | Ok false -> includeFrom (index + 1)
+                | includedOrError -> includedOrError
+        includeFrom 0
 
 let private doesFragmentTypeApply (schema: ISchema) fragment (objectType: ObjectDef) =
     match fragment.TypeCondition with
@@ -162,6 +152,12 @@ let private doesFragmentTypeApply (schema: ISchema) fragment (objectType: Object
         | ValueSome conditionalType when conditionalType.Name = objectType.Name -> true
         | ValueSome (Abstract conditionalType) -> schema.IsPossibleType conditionalType objectType
         | _ -> false
+
+/// The arguments of the directive on the field, none when the field does not have it
+let private directiveArguments (directiveName : string) (field : Field) =
+    field.Directives
+    |> List.vtryFind (fun directive -> directive.Name = directiveName)
+    |> ValueOption.map _.Arguments
 
 /// <summary>
 /// Whether an <c>@defer</c> or <c>@stream</c> directive applies as far as planning can tell: it is disabled only by a
@@ -238,6 +234,57 @@ let private getAbstractionFrag = function
         Debug.Fail "Must be prevented by validation"
         raise (InvalidOperationException $"Expected a fragment to be planned as {nameof ResolveAbstraction}, but it was planned as {kindName kind}")
 
+let private isDeferredFragment (field : ExecutionInfo) =
+    match field.Kind with
+    | ResolveDeferredFragment _ -> true
+    | _ -> false
+
+let private isLive (field : ExecutionInfo) =
+    match field.Kind with
+    | ResolveLive _ -> true
+    | _ -> false
+
+/// The plan of the field without its delivery: a deferred, streamed or live field wraps the plan of the same field delivered with its object
+let private withoutDelivery (field : ExecutionInfo) =
+    match field.Kind with
+    | ResolveDeferred inner
+    | ResolveStreamed (inner, _)
+    | ResolveLive inner -> inner
+    | _ -> field
+
+/// Whether both fields have the directive with the same arguments
+let private haveSameDirective (directiveName : string) (field : ExecutionInfo) (other : ExecutionInfo) =
+    let arguments = directiveArguments directiveName field.Ast
+    arguments.IsSome && arguments = directiveArguments directiveName other.Ast
+
+/// The identifier of the plan entry of a deferred fragment, which no field can have
+let private deferredFragmentIdentifier (fragmentId : int) = $"@defer#%i{fragmentId}"
+
+/// How many ids the deferred fragments of the selection set take, those nested in other deferred fragments included
+let rec private countFragmentIds (fields : ExecutionInfo list) =
+    (0, fields)
+    ||> List.fold (fun count field ->
+        match field.Kind with
+        | ResolveDeferredFragment (_, fragmentId, _, fragmentFields) ->
+            count
+            |> max (fragmentId + 1)
+            |> max (countFragmentIds fragmentFields)
+        | _ -> count
+    )
+
+/// The selection set with the number added to the id of every deferred fragment, those nested in other deferred fragments included
+let rec private shiftFragmentIds (shift : int) (fields : ExecutionInfo list) =
+    fields
+    |> List.map (fun field ->
+        match field.Kind with
+        | ResolveDeferredFragment (label, fragmentId, enabled, fragmentFields) ->
+            let fragmentId = fragmentId + shift
+            { field with
+                Identifier = deferredFragmentIdentifier fragmentId
+                Kind = ResolveDeferredFragment (label, fragmentId, enabled, shiftFragmentIds shift fragmentFields) }
+        | _ -> field
+    )
+
 /// Compares lists of execution kinds element by element, by reference
 let private kindListComparer =
     { new IEqualityComparer<ExecutionInfoKind list> with
@@ -302,14 +349,44 @@ type internal PlanMerger
     (budget : PlanBudget) =
     let mergedKinds = Dictionary<ExecutionInfoKind list, ExecutionInfoKind> (kindListComparer)
 
+    /// The includer of a field selected more than once, which is included when any selection of it is
+    let mergeIncluders (first : Includer) (later : Includer seq) : Includer =
+        if later |> Seq.forall (fun includer -> obj.ReferenceEquals (includer, first)) then
+            first
+        else
+            let includers = HashSet<Includer> (HashIdentity.Reference)
+            includers.Add first |> ignore
+            includers.UnionWith later
+            if includers.Contains alwaysIncluded then alwaysIncluded else includeAny (Seq.toArray includers)
+
     /// The number of fields that the merged plans may still hold
     member _.Budget = budget
 
-    /// The first field with the plans of every selection of it merged
+    /// <summary>
+    /// The first field with the plans of every selection of it merged.
+    /// </summary>
+    /// <remarks>
+    /// The field is deferred or streamed only when every selection of it is, with the same arguments. Otherwise one of them
+    /// asks for the field with its object, which then holds all of it: the directives let the server deliver sooner than
+    /// asked. The field is live when any selection of it is.
+    /// </remarks>
     member this.MergeFields (first : ExecutionInfo, later : ExecutionInfo seq) : ExecutionInfo =
-        let kinds = first.Kind :: [ for field in later -> field.Kind ]
+        let kinds = [
+            (withoutDelivery first).Kind
+            for field in later do
+                (withoutDelivery field).Kind
+        ]
         let kind = this.MergeKinds (first.Identifier, kinds)
-        if obj.ReferenceEquals (kind, first.Kind) then first else { first with Kind = kind }
+        let includer = mergeIncluders first.Include (later |> Seq.map _.Include)
+        if obj.ReferenceEquals (kind, first.Kind) && obj.ReferenceEquals (includer, first.Include) && not (later |> Seq.exists isLive) then
+            first
+        else
+            let field = { first with Kind = kind; Include = includer }
+            match first.Kind with
+            | _ when isLive first || later |> Seq.exists isLive -> { field with Kind = ResolveLive field }
+            | ResolveDeferred _ when later |> Seq.forall (haveSameDirective "defer" first) -> { field with Kind = ResolveDeferred field }
+            | ResolveStreamed (_, mode) when later |> Seq.forall (haveSameDirective "stream" first) -> { field with Kind = ResolveStreamed (field, mode) }
+            | _ -> field
 
     /// The plans of the selections of a field merged into one
     member this.MergeKinds (identifier : string, kinds : ExecutionInfoKind list) : ExecutionInfoKind =
@@ -370,18 +447,49 @@ type internal PlanMerger
             mergedKinds.Add (kinds, kind)
             kind
 
-    /// The fields of the selection sets as one: the fields of the first in order, then the fields only the others select,
-    /// each field selected more than once with its plans merged
+    /// The fields of the selection sets of one object as one: the fields of the first in order, then the fields only the
+    /// others select, each field selected more than once with its plans merged
     member this.MergeLists (lists : ExecutionInfo list list) : ExecutionInfo list =
         match lists with
         | [] -> []
         | [ fields ] -> fields
-        | first :: later ->
+        | _ ->
             let merged = PlannedFields this
-            first |> List.iter merged.Add
-            for fields in later do
+            // The ids of deferred fragments are unique only among the fragments of the selection set they come from
+            let mutable takenIds = 0
+            for fields in lists do
+                let ids = countFragmentIds fields
+                let fields = if takenIds > 0 && ids > 0 then shiftFragmentIds takenIds fields else fields
+                takenIds <- takenIds + ids
                 fields |> List.iter merged.Merge
-            merged.ToList ()
+            this.WithoutDirectlySelectedFields (merged.ToList ())
+
+    /// A field selected directly on the object is executed with it, so a deferred fragment that also selects it
+    /// delivers only its other fields, and whatever the fragment selects under that field is selected on the object's
+    /// own field instead, wherever in the selection the fragment stands; a fragment left without fields delivers nothing
+    /// and is dropped
+    member this.WithoutDirectlySelectedFields (plannedFields : ExecutionInfo list) : ExecutionInfo list =
+        if not (plannedFields |> List.exists isDeferredFragment) then
+            plannedFields
+        else
+            let ownFields = PlannedFields this
+            let fragments = ResizeArray<ExecutionInfo> ()
+            for field in plannedFields do
+                if isDeferredFragment field then fragments.Add field else ownFields.Add field
+            let remainingFragments = ResizeArray<ExecutionInfo> (fragments.Count)
+            for fragment in fragments do
+                match fragment.Kind with
+                | ResolveDeferredFragment (label, fragmentId, enabled, fragmentFields) ->
+                    // Merging an overlapping field adds no identifier, so only the fields selected directly are contained
+                    let overlapping, remaining =
+                        fragmentFields
+                        |> List.partition (fun fragmentField -> ownFields.Contains fragmentField.Identifier)
+                    overlapping |> List.iter ownFields.Merge
+                    match remaining with
+                    | [] -> ()
+                    | remaining -> remainingFragments.Add { fragment with Kind = ResolveDeferredFragment (label, fragmentId, enabled, remaining) }
+                | _ -> ()
+            [ yield! ownFields.ToList (); yield! remainingFragments ]
 
 /// <summary>
 /// The fields of a selection set while it is planned, in selection order, indexed by identifier, so that adding a field
@@ -451,13 +559,9 @@ let internal inlineDeferredFragments (budget : PlanBudget) (inlines : ExecutionI
 
 /// Whether a plan holds deferred fragment entries, which copy the field whose selection set holds them
 let private hasDeferredFragments (kind : ExecutionInfoKind) =
-    let isEntry (field : ExecutionInfo) =
-        match field.Kind with
-        | ResolveDeferredFragment _ -> true
-        | _ -> false
     match kind with
-    | SelectFields fields -> fields |> List.exists isEntry
-    | ResolveAbstraction typeFields -> typeFields |> Map.exists (fun _ fields -> fields |> List.exists isEntry)
+    | SelectFields fields -> fields |> List.exists isDeferredFragment
+    | ResolveAbstraction typeFields -> typeFields |> Map.exists (fun _ fields -> fields |> List.exists isDeferredFragment)
     | _ -> false
 
 /// The fields with their deferred fragment entries, nested ones included, copying the field instead
@@ -502,16 +606,22 @@ let private plannedSelectionKeyComparer =
                 LanguagePrimitives.PhysicalHash includer
             ) }
 
-/// Compares the directives of a selection and the includer of its parent by reference
+/// Compares the names of a directive and of its variable, and the includer the directive restricts by reference
 let private includerKeyComparer =
-    { new IEqualityComparer<struct (Directive list * Includer)> with
+    { new IEqualityComparer<struct (string * string * Includer)> with
         member _.Equals (x, y) =
-            let struct (xDirectives, xParent) = x
-            let struct (yDirectives, yParent) = y
-            obj.ReferenceEquals (xDirectives, yDirectives) && obj.ReferenceEquals (xParent, yParent)
+            let struct (xDirective, xVariable, xIncluder) = x
+            let struct (yDirective, yVariable, yIncluder) = y
+            obj.ReferenceEquals (xIncluder, yIncluder)
+            && String.Equals (xDirective, yDirective, StringComparison.Ordinal)
+            && String.Equals (xVariable, yVariable, StringComparison.Ordinal)
         member _.GetHashCode key =
-            let struct (directives, parent) = key
-            HashCode.Combine (LanguagePrimitives.PhysicalHash directives, LanguagePrimitives.PhysicalHash parent) }
+            let struct (directive, variable, includer) = key
+            HashCode.Combine (
+                StringComparer.Ordinal.GetHashCode directive,
+                StringComparer.Ordinal.GetHashCode variable,
+                LanguagePrimitives.PhysicalHash includer
+            ) }
 
 /// <summary>
 /// The state of planning one operation: the fragments of the document by name, the includers built so far, the plans
@@ -524,9 +634,9 @@ let private includerKeyComparer =
 /// a document of a few hundred characters could take hours to plan.
 /// </para>
 /// <para>
-/// A plan is reused for the same field, return type and includer, which are compared by reference, so the includer of
-/// a selection is built once for its directives and the includer of its parent. Otherwise every possible type would
-/// build its own includers for the selections under it, and none of their plans would be reused.
+/// A plan is reused for the same field, return type and includer, which are compared by reference, so an includer is
+/// built once for a variable and the includer of the parent. Otherwise every possible type would build its own includers
+/// for the selections under it, and none of their plans would be reused.
 /// </para>
 /// <para>
 /// A deferred fragment entry copies the field whose selection set holds it, so a reused plan gets entries copied from
@@ -546,9 +656,34 @@ type private PlanState
             | FragmentDefinition fragment when fragment.Name.IsSome && not (fragments.ContainsKey fragment.Name.Value) ->
                 fragments.Add (fragment.Name.Value, fragment)
             | _ -> ()
-    let includers = Dictionary<struct (Directive list * Includer), Includer> (includerKeyComparer)
+    let includers = Dictionary<struct (string * string * Includer), Includer> (includerKeyComparer)
+    let possibleTypeNames = Dictionary<string, HashSet<string>> (StringComparer.Ordinal)
+
+    /// The names of the object types that the abstract type can be of, listed once for all the fragments on it
+    let getPossibleTypeNames (typeName : string) (abstractDef : AbstractDef) =
+        match possibleTypeNames.TryGetValue typeName with
+        | true, names -> names
+        | false, _ ->
+            let names = HashSet<string> (ctx.Schema.GetPossibleTypes abstractDef |> Seq.map _.Name, StringComparer.Ordinal)
+            possibleTypeNames.Add (typeName, names)
+            names
 
     member _.Context = ctx
+
+    /// <summary>
+    /// The type that the fields of a fragment are selected on, and the object types that a value the fragment applies to
+    /// can be of, when the fragment stands in a selection set of <paramref name="parentDef"/> for <paramref name="objectDefs"/>.
+    /// </summary>
+    member _.NarrowTypes (typeCondition : string voption, parentDef : OutputDef, objectDefs : ObjectDef[]) =
+        match typeCondition with
+        | ValueNone -> struct (parentDef, objectDefs)
+        | ValueSome typeName ->
+            match ctx.Schema.TryFindType typeName with
+            | ValueSome (Abstract abstractDef) ->
+                let possibleNames = getPossibleTypeNames typeName abstractDef
+                struct (abstractDef :?> OutputDef, objectDefs |> Array.filter (fun objectDef -> possibleNames.Contains objectDef.Name))
+            // An object type that the value cannot be of leaves no object types, so the fragment selects nothing
+            | _ -> struct (parentDef, objectDefs |> Array.filter (fun objectDef -> objectDef.Name = typeName))
 
     /// The fragment definition with the name
     member _.TryFindFragment (name : string) =
@@ -556,18 +691,39 @@ type private PlanState
         | true, fragment -> ValueSome fragment
         | false, _ -> ValueNone
 
-    /// The includer of a selection with the directives under the parent includer, the same instance for the same two
-    member _.GetIncluder (directives : Directive list, parentIncluder : Includer) =
-        match directives with
-        | [] -> parentIncluder
-        | _ ->
-            let key = struct (directives, parentIncluder)
-            match includers.TryGetValue key with
-            | true, includer -> includer
-            | false, _ ->
-                let includer = getIncluder directives parentIncluder
-                includers.Add (key, includer)
-                includer
+    /// <summary>
+    /// The includer of a selection with the directives under the parent includer, the same instance for the same variables
+    /// and parent includer, wherever the directives stand.
+    /// </summary>
+    member _.GetIncluder (directives : Directive list, parentIncluder : Includer) : Includer =
+        let restrict (includer : Includer) (directive : Directive) (includedWhen : bool) : Includer =
+            match directive.If.Value with
+            | VariableName variableName ->
+                let key = struct (directive.Name, variableName, includer)
+                match includers.TryGetValue key with
+                | true, restricted -> restricted
+                | false, _ ->
+                    let condition = conditionOfVariable directive.Name variableName
+                    let restricted : Includer =
+                        fun variables ->
+                            match includer variables with
+                            | Ok true -> condition variables |> Result.map (fun value -> value = includedWhen)
+                            // What is excluded already stays excluded, so the variable is not looked at: it may be null
+                            | excludedOrError -> excludedOrError
+                    includers.Add (key, restricted)
+                    restricted
+            | literal ->
+                match coerceBoolInput (InlineConstant literal) with
+                | Ok value when value = includedWhen -> includer
+                | Ok _ -> neverIncluded
+                | error -> fun _ -> error
+        (parentIncluder, directives)
+        ||> List.fold (fun includer directive ->
+            match directive.Name with
+            | "skip" -> restrict includer directive false
+            | "include" -> restrict includer directive true
+            | _ -> includer
+        )
 
     /// The plans of the selection sets of fields, as their execution kinds, each with whether it holds deferred fragment entries
     member val PlannedSelections =
@@ -582,20 +738,37 @@ type private PlanState
 /// unique among the deferred fragments of the selection set.
 /// </summary>
 /// <remarks>
+/// <para>
 /// A fragment is spread once. A deferred spread never stands in for a direct spread of the same fragment, whichever
 /// comes first in the document, so the two are tracked apart: a direct spread is skipped only after a direct spread,
 /// a deferred spread after a spread of either kind.
+/// </para>
+/// <para>
+/// A spread does not stand in for a spread with another includer either: the variables of a request may exclude the
+/// first and include the second, so both are planned, and their fields are merged into fields that either includes.
+/// </para>
 /// </remarks>
 type private SelectionScope = {
-    VisitedFragments : HashSet<string>
-    DeferredFragments : HashSet<string>
+    VisitedFragments : HashSet<struct (string * Includer)>
+    DeferredFragments : HashSet<struct (string * Includer)>
     mutable NextFragmentId : int
 }
 
+/// Compares the names of fragments, and the includers of their spreads by reference
+let private spreadComparer =
+    { new IEqualityComparer<struct (string * Includer)> with
+        member _.Equals (x, y) =
+            let struct (xName, xIncluder) = x
+            let struct (yName, yIncluder) = y
+            String.Equals (xName, yName, StringComparison.Ordinal) && obj.ReferenceEquals (xIncluder, yIncluder)
+        member _.GetHashCode spread =
+            let struct (name, includer) = spread
+            HashCode.Combine (StringComparer.Ordinal.GetHashCode name, LanguagePrimitives.PhysicalHash includer) }
+
 /// The scope of a selection set no fragment was spread into yet.
 let private newScope () = {
-    VisitedFragments = HashSet<string> (StringComparer.Ordinal)
-    DeferredFragments = HashSet<string> (StringComparer.Ordinal)
+    VisitedFragments = HashSet<struct (string * Includer)> (spreadComparer)
+    DeferredFragments = HashSet<struct (string * Includer)> (spreadComparer)
     NextFragmentId = 0
 }
 
@@ -603,19 +776,12 @@ let private newScope () = {
 /// Whether the fragment spread is planned, recording it in the scope when it is, as documented on
 /// <see cref="SelectionScope"/>.
 /// </summary>
-let private tryVisitSpread (scope : SelectionScope) (spreadName : string) (isDeferred : bool) =
-    let spreadDirectly = scope.VisitedFragments.Contains spreadName
+let private tryVisitSpread (scope : SelectionScope) (spreadName : string) (includer : Includer) (isDeferred : bool) =
+    let spread = struct (spreadName, includer)
     if isDeferred then
-        if spreadDirectly || scope.DeferredFragments.Contains spreadName then
-            false
-        else
-            scope.DeferredFragments.Add spreadName |> ignore
-            true
-    elif spreadDirectly then
-        false
+        not (scope.VisitedFragments.Contains spread) && scope.DeferredFragments.Add spread
     else
-        scope.VisitedFragments.Add spreadName |> ignore
-        true
+        scope.VisitedFragments.Add spread
 
 /// <summary>
 /// The <c>@defer</c> directive of a fragment spread or inline fragment, when it applies as far as planning can tell.
@@ -647,7 +813,7 @@ let private directiveEnabledAtExecution (directive : Directive) : Includer =
             match variables.TryGetValue name with
             | true, (:? bool as enabled) -> Ok enabled
             | _ -> Ok true
-    | _ -> incl
+    | _ -> alwaysIncluded
 
 /// The next id of a deferred fragment of the selection set.
 let private allocateFragmentId (scope : SelectionScope) =
@@ -659,38 +825,8 @@ let private allocateFragmentId (scope : SelectionScope) =
 /// stands among that object's fields under an identifier no field can have
 let private deferredFragmentEntry (directive : Directive) (fragmentId : int) (info : ExecutionInfo) (fragmentFields : ExecutionInfo list) =
     { info with
-        Identifier = $"@defer#{fragmentId}"
+        Identifier = deferredFragmentIdentifier fragmentId
         Kind = ResolveDeferredFragment (directiveLabel directive, fragmentId, directiveEnabledAtExecution directive, fragmentFields) }
-
-/// A field selected directly on the object is executed with it, so a deferred fragment that also selects it
-/// delivers only its other fields, and whatever the fragment selects under that field is selected on the object's
-/// own field instead, wherever in the selection the fragment stands; a fragment left without fields delivers nothing
-/// and is dropped
-let private withoutDirectlySelectedFields (merger : PlanMerger) (plannedFields : ExecutionInfo list) =
-    let isDeferredFragment (field : ExecutionInfo) =
-        match field.Kind with
-        | ResolveDeferredFragment _ -> true
-        | _ -> false
-    if not (plannedFields |> List.exists isDeferredFragment) then
-        plannedFields
-    else
-        let ownFields = PlannedFields merger
-        let fragments = ResizeArray<ExecutionInfo> ()
-        for field in plannedFields do
-            if isDeferredFragment field then fragments.Add field else ownFields.Add field
-        let remainingFragments = ResizeArray<ExecutionInfo> (fragments.Count)
-        for fragment in fragments do
-            match fragment.Kind with
-            | ResolveDeferredFragment (label, fragmentId, enabled, fragmentFields) ->
-                // Merging an overlapping field adds no identifier, so only the fields selected directly are contained
-                let overlapping, remaining =
-                    fragmentFields |> List.partition (fun fragmentField -> ownFields.Contains fragmentField.Identifier)
-                overlapping |> List.iter ownFields.Merge
-                match remaining with
-                | [] -> ()
-                | remaining -> remainingFragments.Add { fragment with Kind = ResolveDeferredFragment (label, fragmentId, enabled, remaining) }
-            | _ -> ()
-        [ yield! ownFields.ToList (); yield! remainingFragments ]
 
 let rec private plan (state : PlanState) (info : ExecutionInfo) : ExecutionInfo =
     match info.ReturnDef with
@@ -724,10 +860,21 @@ and private planFieldSelection (state : PlanState) (info : ExecutionInfo) : Exec
     | false, _ ->
         let planned =
             match info.ReturnDef with
-            | Abstract _ -> planAbstraction state info.Ast.SelectionSet info (newScope ()) ValueNone
+            | Abstract abstractDef ->
+                let objectDefs = state.Context.Schema.GetPossibleTypes abstractDef
+                planAbstraction state info.Ast.SelectionSet info (newScope ()) info.ReturnDef objectDefs
             | _ -> planSelection state info.Ast.SelectionSet info (newScope ())
         state.PlannedSelections.Add (key, struct (planned.Kind, hasDeferredFragments planned.Kind))
         planned
+
+/// The plan of a field, delivered as its directives say
+and private planField (state : PlanState) (info : ExecutionInfo) : ExecutionInfo =
+    let executionPlan = plan state info
+    match info.Ast with
+    | Deferred -> { executionPlan with Kind = ResolveDeferred executionPlan }
+    | Live -> { executionPlan with Kind = ResolveLive executionPlan }
+    | Streamed mode -> { executionPlan with Kind = ResolveStreamed (executionPlan, mode) }
+    | Planned -> executionPlan
 
 and private planSelection (state : PlanState) (selectionSet: Selection list) (info: ExecutionInfo) (scope : SelectionScope) : ExecutionInfo =
     let ctx = state.Context
@@ -739,24 +886,15 @@ and private planSelection (state : PlanState) (selectionSet: Selection list) (in
     let addFragmentFields (fragmentInfo : ExecutionInfo) (directives : Directive list) (fragmentFields : ExecutionInfo list) =
         match deferredFragmentDirective directives with
         | ValueSome directive -> fields.Add (deferredFragmentEntry directive (allocateFragmentId scope) fragmentInfo fragmentFields)
-        | ValueNone -> fragmentFields |> List.iter fields.Merge // filter out already existing fields
+        | ValueNone -> fragmentFields |> List.iter fields.Merge
     for selection in selectionSet do
-        // FIXME: includer is not passed along from top level fragments (both inline and spreads)
         let includer = state.GetIncluder (selection.Directives, info.Include)
         let updatedInfo = { info with Include = includer }
         match selection with
-        | Field field ->
-            if not (fields.Contains field.AliasOrName) then
-                let innerInfo = objectInfo ctx parentDef field includer
-                let executionPlan = plan state innerInfo
-                match field with
-                | Deferred -> fields.Add { executionPlan with Kind = ResolveDeferred executionPlan }
-                | Live -> fields.Add { executionPlan with Kind = ResolveLive executionPlan }
-                | Streamed mode -> fields.Add { executionPlan with Kind = ResolveStreamed (executionPlan, mode) }
-                | Planned -> fields.Add executionPlan
+        | Field field -> objectInfo ctx parentDef field includer |> planField state |> fields.Merge
         | FragmentSpread spread ->
             // A fragment already found is not spread again
-            if tryVisitSpread scope spread.Name (deferredFragmentDirective spread.Directives).IsSome then
+            if tryVisitSpread scope spread.Name includer (deferredFragmentDirective spread.Directives).IsSome then
                 match state.TryFindFragment spread.Name with
                 | ValueSome fragment when doesFragmentTypeApply ctx.Schema fragment parentDef ->
                     // Retrieve fragment data just as it was normal selection set
@@ -769,9 +907,20 @@ and private planSelection (state : PlanState) (selectionSet: Selection list) (in
             let fragmentInfo = planSelection state fragment.SelectionSet updatedInfo scope
             addFragmentFields updatedInfo fragment.Directives (getSelectionFrag fragmentInfo.Kind)
         | InlineFragment _ -> ()
-    { info with Kind = SelectFields (withoutDirectlySelectedFields state.Merger (fields.ToList ())) }
+    { info with Kind = SelectFields (state.Merger.WithoutDirectlySelectedFields (fields.ToList ())) }
 
-and private planAbstraction (state : PlanState) (selectionSet: Selection list) (info : ExecutionInfo) (scope : SelectionScope) typeCondition : ExecutionInfo =
+/// <summary>
+/// The plan of a selection set of an abstract type: of a field returning that type, or of a fragment within such a
+/// selection set, which applies to <paramref name="objectDefs"/> only.
+/// </summary>
+and private planAbstraction
+    (state : PlanState)
+    (selectionSet : Selection list)
+    (info : ExecutionInfo)
+    (scope : SelectionScope)
+    (parentDef : OutputDef)
+    (objectDefs : ObjectDef[])
+    : ExecutionInfo =
     let ctx = state.Context
     let typeFields = Dictionary<string, PlannedFields> (StringComparer.Ordinal)
     let fieldsOfType (typeName : string) =
@@ -792,42 +941,35 @@ and private planAbstraction (state : PlanState) (selectionSet: Selection list) (
             for KeyValue (typeName, fields) in fragmentFields do
                 (fieldsOfType typeName).Add (deferredFragmentEntry directive fragmentId fragmentInfo fields)
         | ValueNone ->
-            // Filter out already existing fields
             for KeyValue (typeName, fields) in fragmentFields do
                 let typeFields = fieldsOfType typeName
                 fields |> List.iter typeFields.Merge
+    /// The selection set of a fragment is planned for the object types that the fragments around it and its own type
+    /// condition leave
+    let planFragment (fragmentInfo : ExecutionInfo) (directives : Directive list) (fragment : FragmentDefinition) =
+        let struct (fragmentParentDef, fragmentObjectDefs) = state.NarrowTypes (fragment.TypeCondition, parentDef, objectDefs)
+        let planned = planAbstraction state fragment.SelectionSet fragmentInfo scope fragmentParentDef fragmentObjectDefs
+        addFragmentFields fragmentInfo directives (getAbstractionFrag planned.Kind)
     for selection in selectionSet do
         let includer = state.GetIncluder (selection.Directives, info.Include)
         let innerData = { info with Include = includer }
         match selection with
         | Field field ->
-            for KeyValue (typeName, data) in abstractionInfo ctx (info.ReturnDef :?> AbstractDef) field typeCondition includer do
-                let executionPlan = plan state data
-                let executionPlan =
-                    match field with
-                    | Deferred -> { executionPlan with Kind = ResolveDeferred executionPlan }
-                    | Live -> { executionPlan with Kind = ResolveLive executionPlan }
-                    | Streamed mode -> { executionPlan with Kind = ResolveStreamed (executionPlan, mode) }
-                    | Planned -> executionPlan
-                (fieldsOfType typeName).Merge executionPlan
+            for objectDef in objectDefs do
+                abstractionInfo ctx parentDef objectDef field includer
+                |> Option.iter (fun fieldInfo -> planField state fieldInfo |> (fieldsOfType objectDef.Name).Merge)
         | FragmentSpread spread ->
             // A fragment already found is not spread again
-            if tryVisitSpread scope spread.Name (deferredFragmentDirective spread.Directives).IsSome then
+            if tryVisitSpread scope spread.Name includer (deferredFragmentDirective spread.Directives).IsSome then
                 match state.TryFindFragment spread.Name with
-                | ValueSome fragment ->
-                    // Retrieve fragment data just as it was normal selection set
-                    let fragmentInfo = planAbstraction state fragment.SelectionSet innerData scope fragment.TypeCondition
-                    addFragmentFields innerData spread.Directives (getAbstractionFrag fragmentInfo.Kind)
+                | ValueSome fragment -> planFragment innerData spread.Directives fragment
                 | ValueNone -> ()
-        | InlineFragment fragment ->
-            // Retrieve fragment data just as it was normal selection set
-            let fragmentInfo = planAbstraction state fragment.SelectionSet innerData scope fragment.TypeCondition
-            addFragmentFields innerData fragment.Directives (getAbstractionFrag fragmentInfo.Kind)
+        | InlineFragment fragment -> planFragment innerData fragment.Directives fragment
     // Always return ResolveAbstraction kind, even for empty maps.
     // An empty map is a valid state representing "no fields selected for this type condition."
     let plannedTypeFields =
         typeFields
-        |> Seq.map (fun (KeyValue (typeName, fields)) -> typeName, withoutDirectlySelectedFields state.Merger (fields.ToList ()))
+        |> Seq.map (fun (KeyValue (typeName, fields)) -> typeName, state.Merger.WithoutDirectlySelectedFields (fields.ToList ()))
         |> Map.ofSeq
     { info with Kind = ResolveAbstraction plannedTypeFields }
 
@@ -857,7 +999,7 @@ let internal planOperationWithin (maxFields : int) (ctx : PlanningContext) : Exe
         ParentDef = ctx.RootDef
         ReturnDef = ctx.RootDef
         Definition = Unchecked.defaultof<FieldDef>
-        Include = incl
+        Include = alwaysIncluded
         IsNullable = false }
     let resolvedInfo = planSelection (PlanState (ctx, PlanBudget maxFields)) ctx.Operation.SelectionSet rootInfo (newScope ())
     let fields =

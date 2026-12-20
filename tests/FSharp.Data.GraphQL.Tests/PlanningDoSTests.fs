@@ -498,17 +498,17 @@ let ``Executing fragments deferred conditionally on a variable in the objects of
         |> equals (List.replicate 1_000 null)
 
 [<Fact>]
-let ``Inlining a selection set on several threads at once merges it once`` () =
+let ``Applying the variables to a selection set on several threads at once merges it once`` () =
     // The objects of a list may be executed on several threads, and every thread that asks for the selection set before
     // the first merge is stored would run its own merge, the expensive part, unless only the stored entry runs it
     let fields = (planIsolated executor "{ hello }").Fields
-    let cache = Execution.InlinedSelectionSets ()
+    let cache = Execution.RequestSelectionSets ()
     let merges = ref 0
     let mergeSlowly (fields : ExecutionInfo list) =
         Interlocked.Increment &merges.contents |> ignore
         // Long enough for the other threads to ask for the same fields while this merge is still running
         Thread.Sleep 500
-        fields |> List.map id
+        Ok (fields |> List.map id)
     let threadCount = 8
     let results = Array.zeroCreate<ExecutionInfo list> threadCount
     // An exception that leaves a thread ends the process, so the threads hand theirs to the test
@@ -522,7 +522,9 @@ let ``Inlining a selection set on several threads at once merges it once`` () =
                         (fun () ->
                             start.Wait ()
                             try
-                                results[index] <- cache.GetOrInline (fields, mergeSlowly)
+                                match cache.GetOrSelect (fields, mergeSlowly) with
+                                | Ok selected -> results[index] <- selected
+                                | Error errors -> failwith $"Unexpected errors: %A{errors}"
                             with ex ->
                                 failures.Enqueue ex
                         ),
@@ -541,7 +543,7 @@ let ``Inlining a selection set on several threads at once merges it once`` () =
                 index
     ]
     if not unfinished.IsEmpty then
-        fail $"Workers %A{unfinished} of %i{threadCount} did not finish within %O{timeout}, so GetOrInline is deadlocked or too slow."
+        fail $"Workers %A{unfinished} of %i{threadCount} did not finish within %O{timeout}, so GetOrSelect is deadlocked or too slow."
     Assert.Empty failures
     Assert.Equal (1, merges.Value)
     for result in results do
