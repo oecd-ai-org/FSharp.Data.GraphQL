@@ -128,6 +128,32 @@ let ``Can subscribe to sync field and get results``() =
     | _ -> failwith "Expected Stream GQLResponse"
 
 [<Fact>]
+let ``Can subscribe to a field selected twice and get the selections of both``() =
+    // Validation takes the two selections for one root field, as CollectFields does, so planning has to keep both of them
+    let expected = SubscriptionResult (NameValueLookup.ofList [
+            "watchData", upcast NameValueLookup.ofList [
+                "id", upcast 1
+                "data", upcast "Updated value 1"
+            ]
+        ]
+    )
+    let query = parse """subscription Test {
+        watchData(id: 1) { id }
+        watchData(id: 1) { data }
+    }"""
+    let result = executor.AsyncExecute(query, getMockInputContext) |> sync
+    match result with
+    | Stream data ->
+        use sub = Observer.create data
+        updateValue 1 "Updated value 1"
+        sub.WaitForItem()
+        sub.Received
+        |> Seq.cast<GQLSubscriptionResponseContent>
+        |> contains expected
+        |> ignore
+    | _ -> failwith "Expected Stream GQLResponse"
+
+[<Fact>]
 let ``Can subscribe to tagged sync field and get results with expected tag``() =
     let expected = SubscriptionResult (NameValueLookup.ofList [
             "watchDataByKey", upcast NameValueLookup.ofList [

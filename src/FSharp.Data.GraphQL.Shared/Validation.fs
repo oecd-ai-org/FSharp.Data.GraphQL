@@ -460,9 +460,9 @@ module Ast =
     /// The size of a selection set before its fragment spreads are inlined.
     [<Struct>]
     type private SelectionSetShape = {
-        /// The number of fields, inline fragments and fragment spreads, nested ones included, of their directives and of the arguments of those.
+        /// The number of fields, inline fragments and fragment spreads, nested ones included, of their directives and of the arguments of those. Counting stops once the cap that the shape is measured with is reached.
         Selections : int64
-        /// The deepest nesting level; the selection set itself is level 1, and each field selection set, inline fragment, fragment spread, and list or object of an argument adds one.
+        /// The deepest nesting level, which is incomplete once the selections reach the cap; the selection set itself is level 1, and each field selection set, inline fragment, fragment spread, and list or object of an argument adds one.
         Depth : int
         /// The fragment spreads with the level of the selection set that contains each of them.
         Spreads : ResizeArray<struct (string * int)>
@@ -525,14 +525,16 @@ module Ast =
             | NamedType _ -> isNamed <- true
         depth
 
-    // Iterative, so a deeply nested document cannot overflow the stack here
-    let private getSelectionSetShape (root : Selection list) =
+    // Iterative, so a deeply nested document cannot overflow the stack here. It stops once the selections reach the cap, which
+    // rejects the document anyway, so that a document built in code, which can hold the same selection many times over, is not
+    // visited once for each path to its selections
+    let private getSelectionSetShape (selectionCap : int64) (root : Selection list) =
         let mutable selections = 0L
         let mutable depth = 0
         let spreads = ResizeArray<struct (string * int)> ()
         let pending = Stack<struct (Selection list * int)> ()
         pending.Push (struct (root, 1))
-        while pending.Count > 0 do
+        while pending.Count > 0 && selections < selectionCap do
             let struct (selectionSet, level) = pending.Pop ()
             if not selectionSet.IsEmpty && level > depth then
                 depth <- level
@@ -552,10 +554,12 @@ module Ast =
                 | FragmentSpread spread -> spreads.Add (struct (spread.Name, level))
         { Selections = selections; Depth = depth; Spreads = spreads }
 
-    let private getFragmentShapes (fragments : Dictionary<string, FragmentDefinition>) =
+    let private getFragmentShapes (selectionCap : int64) (fragments : Dictionary<string, FragmentDefinition>) =
         let shapes = Dictionary<string, SelectionSetShape> (fragments.Count, StringComparer.Ordinal)
         for KeyValue (name, fragment) in fragments do
-            shapes.Add (name, getSelectionSetShape fragment.SelectionSet)
+            let shape = getSelectionSetShape selectionCap fragment.SelectionSet
+            // Validation reads the arguments of the directives of a fragment wherever it is spread, below the level of the spread
+            shapes.Add (name, { shape with Depth = max shape.Depth (directivesDepth fragment.Directives) })
         shapes
 
     /// <summary>
@@ -622,7 +626,9 @@ module Ast =
     /// </remarks>
     let private getInlinableFragments (fragmentDefinitions : FragmentDefinition list) =
         let fragments = getFragmentsByName fragmentDefinitions
-        for name in fragments |> getFragmentShapes |> findCyclicFragments do
+        // The cycles are found in the complete shapes of the fragments, which are not too big to be traversed: the validation
+        // of a document starts with measuring it
+        for name in fragments |> getFragmentShapes Int64.MaxValue |> findCyclicFragments do
             fragments.Remove name |> ignore
         fragments
 
@@ -646,10 +652,15 @@ module Ast =
     /// and the traversal is iterative, so neither an exponential fragment bomb nor a long chain of fragments can stall
     /// or overflow it.
     /// </para>
+    /// <para>
+    /// Each selection set is traversed only until its selections reach the cap, so a document built in code that shares the
+    /// same selections many times over is not traversed once for each path to them. The depth of a document whose selections
+    /// reach the cap is not complete, and it is rejected for its selections anyway.
+    /// </para>
     /// </remarks>
     let internal measureDocument (selectionCap : int64) (ast : Document) : struct (int64 * int) =
         let fragments = getFragmentDefinitions ast |> getFragmentsByName
-        let shapes = getFragmentShapes fragments
+        let shapes = getFragmentShapes selectionCap fragments
         let cyclic = findCyclicFragments shapes
         let allFragmentSelections =
             (0L, shapes.Values)
@@ -702,7 +713,7 @@ module Ast =
                 && LanguagePrimitives.PhysicalEquality fragments[fragment.Name.Value] fragment
                 ->
                 shapes[fragment.Name.Value]
-            | _ -> getSelectionSetShape definition.SelectionSet
+            | _ -> getSelectionSetShape selectionCap definition.SelectionSet
         let mutable selections = 0L
         let mutable depth = 0
         for definition in ast.Definitions do
