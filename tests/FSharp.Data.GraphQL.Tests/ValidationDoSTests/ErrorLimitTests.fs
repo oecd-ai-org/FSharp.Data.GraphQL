@@ -13,10 +13,10 @@ let ``Validation errors are capped`` () =
     let fields = String.Join (" ", Seq.init 500 (fun i -> $"zz%i{i}"))
     let errors = validate $"{{ %s{fields} }}" |> errorMessages
     errors
-    |> List.length
+    |> Array.length
     |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
     errors
-    |> List.last
+    |> Array.last
     |> equals "Too many validation errors, error limit reached. Validation aborted."
 
 [<Fact>]
@@ -31,7 +31,7 @@ let ``Collecting validation errors stops once the limit is exceeded`` () =
         )
     result
     |> errorMessages
-    |> equals [ "error 1"; "error 2"; "error 3"; "error 4" ]
+    |> equals [| "error 1"; "error 2"; "error 3"; "error 4" |]
     // One error beyond the limit is enough to know that validation reports too many
     called.Value |> equals 4
 
@@ -56,7 +56,7 @@ let ``Collecting stops in the nested collections too once one has found more err
         )
     result
     |> errorMessages
-    |> equals [ for i in 1..4 -> $"parent 1, error %i{i}" ]
+    |> equals [| for i in 1..4 -> $"parent 1, error %i{i}" |]
     // The first parent has more errors than the limit of its own, so neither its children nor the other parents are visited
     childrenCalled.Value |> equals 0
 
@@ -101,10 +101,10 @@ let ``Validation of many unknown arguments selected by many fragment spreads doe
             )
         )
     errors
-    |> List.length
+    |> Array.length
     |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
     errors
-    |> List.last
+    |> Array.last
     |> equals "Too many validation errors, error limit reached. Validation aborted."
     Assert.InRange (allocated, 0L, allocationBudget)
 
@@ -117,7 +117,7 @@ let ``Validation reporting fifty thousand errors completes quickly`` () =
             validateDocumentWithLimits Int32.MaxValue 128 Int32.MaxValue introspectionSchema document
             |> errorMessages
         )
-    errors |> List.length |> equals 50_000
+    errors |> Array.length |> equals 50_000
 
 [<Fact>]
 let ``Validation of a field with too many errors does not validate its many children`` () =
@@ -132,11 +132,11 @@ let ``Validation of a field with too many errors does not validate its many chil
             $"{{ field(%s{unknownArguments}) {{ %s{spreads} }} }} fragment F on Query {{ list(%s{knownArguments}) }}"
     let errors = runIsolated (fun () -> validateDocument introspectionSchema document |> errorMessages)
     errors
-    |> List.length
+    |> Array.length
     |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
     errors
-    |> List.head
+    |> Array.head
     |> equals "Field 'field' of type 'Query' does not have an input named 'u0' in its definition."
     errors
-    |> List.last
+    |> Array.last
     |> equals "Too many validation errors, error limit reached. Validation aborted."
