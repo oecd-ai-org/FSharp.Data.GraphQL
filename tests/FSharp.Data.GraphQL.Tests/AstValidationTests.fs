@@ -407,12 +407,12 @@ fragment multipleSubscriptions on Subscription {
 [<Fact>]
 let ``Validation should grant that subscription root fields are counted by response name`` () =
     // CollectFields groups the selections by response name, so these all select one root field
-    let queries = [
+    let queries = [|
         "subscription { ping ping }"
         "subscription { ping ...F } fragment F on Subscription { ping }"
         "subscription { ping ... on Subscription { ping } }"
         "subscription { pong: ping ...F ... { pong: ping } } fragment F on Subscription { pong: ping }"
-    ]
+    |]
     for query in queries do
         Parser.parse query
         |> Validation.Ast.validateDocument schema.Introspected
