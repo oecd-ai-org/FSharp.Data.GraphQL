@@ -1931,7 +1931,7 @@ module Ast =
         if used.Count < names.Count then
             names.ExceptWith used
         else
-            names.RemoveWhere (fun name -> used.Contains name) |> ignore
+            names.RemoveWhere (Predicate<string> used.Contains) |> ignore
 
     /// <summary>
     /// The defined variables that the selection set of an operation does not use, following its fragment spreads.

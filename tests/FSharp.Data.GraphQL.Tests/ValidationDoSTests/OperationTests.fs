@@ -11,9 +11,12 @@ open FSharp.Data.GraphQL.Validation.Ast
 [<Fact>]
 let ``Validation of many operations completes quickly`` () =
     // Counting every operation name against all definitions is quadratic in the number of operations
-    let document = StringBuilder ()
-    for i in 0..23_999 do
-        document.AppendLine $"query Q%i{i} {{ a }}" |> ignore
+    let count = 24_000
+    let operation (index : int) = $"query Q%i{index} {{ a }}"
+    // The last operation has the longest name, so the builder never grows
+    let document = StringBuilder (count * ((operation (count - 1)).Length + Environment.NewLine.Length))
+    for i in 0 .. count - 1 do
+        document.AppendLine (operation i) |> ignore
     let actual = runIsolated (fun () -> validate (document.ToString ()))
     actual |> equals Success
 
