@@ -107,7 +107,11 @@
     <Compile Include="AspNetCore/SubscriptionWorkerTests.fs" />
     <Compile Include="AspNetCore/WebSocketConnectionTests.fs" />
     <Compile Include="TaskSeqFieldTests.fs" />
-    <Compile Include="ValidationCacheTests.fs" />
+    <Compile Include="ValidationCacheTests\Common.fs" />
+    <Compile Include="ValidationCacheTests\KeyTests.fs" />
+    <Compile Include="ValidationCacheTests\CachedResultTests.fs" />
+    <Compile Include="ValidationCacheTests\SharedValidationTests.fs" />
+    <Compile Include="ValidationCacheTests\ExecutorTests.fs" />
     <Compile Include="AssemblyInfo.fs" />
   </ItemGroup>
 
