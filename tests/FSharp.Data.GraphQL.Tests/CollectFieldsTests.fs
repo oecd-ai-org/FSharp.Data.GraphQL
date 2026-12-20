@@ -256,6 +256,42 @@ let ``A field selected under several conditions is executed with the selections 
 
 // Variables of @skip and @include
 
+[<Theory>]
+[<InlineData("query ($skip: Boolean) { x @skip(if: $skip) }")>]
+[<InlineData("query ($skip: Boolean) { node { x @skip(if: $skip) } }")>]
+let ``A nullable variable without a default value is not allowed to exclude a selection`` (query : string) =
+    match execute query [| struct ("skip", "true") |] with
+    | RequestError errors ->
+        let error = Assert.Single errors
+        Assert.StartsWith ("A variable '$skip' can not be used in its reference.", error.Message, StringComparison.Ordinal)
+    | response -> fail $"Expected a request error, but got\n%A{response}"
+
+[<Theory>]
+[<InlineData("query ($value: Boolean) { nullableNode @defer(if: $value) { x } }")>]
+[<InlineData("query ($value: Boolean) { nodes @stream(if: $value) { x } }")>]
+[<InlineData("query ($value: Int) { nodes @stream(initialCount: $value) { x } }")>]
+let ``A nullable variable is allowed where the argument of the directive is nullable or has a default value`` (query : string) =
+    match execute query [||] with
+    | Deferred (_, errors, _) -> Assert.Empty errors
+    | response -> fail $"Expected a response with deferred payloads, but got\n%A{response}"
+
+[<Fact>]
+let ``The variable of a directive is checked against the argument of the directive and not of its field`` () =
+    let fieldType =
+        Define.Object<obj>("Query", [ Define.Field ("field", IntType, [ Define.Input ("if", IntType) ], (fun ctx _ -> ctx.Arg "if")) ])
+    let query = "query ($skip: Boolean!, $value: Int!) { field(if: $value) @skip(if: $skip) }"
+    let variables =
+        ImmutableDictionary.CreateRange [|
+            KeyValuePair ("skip", JsonDocument.Parse("false").RootElement)
+            KeyValuePair ("value", JsonDocument.Parse("7").RootElement)
+        |]
+
+    let response =
+        Executor<obj>(Schema fieldType).AsyncExecute(query, getMockInputContext, variables = variables)
+        |> sync
+
+    Assert.Equal ("""{"field":7}""", dataOf response)
+
 [<Fact>]
 let ``A root field whose directive gets null instead of its default value fails the request`` () =
     match execute "query ($skip: Boolean = true) { x @skip(if: $skip) y }" [| struct ("skip", "null") |] with

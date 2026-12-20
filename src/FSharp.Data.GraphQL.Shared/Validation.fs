@@ -2825,6 +2825,7 @@ module Ast =
             | _ -> Success)
 
     let rec private checkVariableUsageAllowedOnSelection
+        (directiveDefinitions : IntrospectionDirective[])
         (varNamesAndTypeRefs : Map<string, VariableDefinition * IntrospectionTypeRef>)
         (visitedFragments : string list)
         (selection : SelectionInfo)
@@ -2843,12 +2844,17 @@ module Ast =
                     |> checkVariableUsageAllowedOnArguments selection.InputValues varNamesAndTypeRefs selection.Path
                 let selectionValid =
                     selection.SelectionSet
-                    |> ValidationResult.collect (checkVariableUsageAllowedOnSelection varNamesAndTypeRefs visitedFragments)
+                    |> ValidationResult.collect (checkVariableUsageAllowedOnSelection directiveDefinitions varNamesAndTypeRefs visitedFragments)
                 let directivesValid =
                     selection.Field.Directives
                     |> ValidationResult.collect (fun directive ->
-                        directive.Arguments
-                        |> checkVariableUsageAllowedOnArguments selection.InputValues varNamesAndTypeRefs selection.Path)
+                        match directiveDefinitions |> Array.vtryFind (fun definition -> definition.Name = directive.Name) with
+                        | ValueSome definition ->
+                            directive.Arguments
+                            |> checkVariableUsageAllowedOnArguments definition.Args varNamesAndTypeRefs selection.Path
+                        // A directive that the schema does not define is reported by its own rule
+                        | ValueNone -> Success
+                    )
                 argumentsValid @@ selectionValid @@ directivesValid
             | ValueNone -> Success
 
@@ -2863,7 +2869,7 @@ module Ast =
                 })
                 |> Map.ofList
             def.SelectionSet
-            |> ValidationResult.collect (checkVariableUsageAllowedOnSelection varNamesAndTypeRefs []))
+            |> ValidationResult.collect (checkVariableUsageAllowedOnSelection ctx.Schema.Directives varNamesAndTypeRefs []))
 
     let private isIncrementalDirective (directive : Directive) = directive.Name = "defer" || directive.Name = "stream"
 
