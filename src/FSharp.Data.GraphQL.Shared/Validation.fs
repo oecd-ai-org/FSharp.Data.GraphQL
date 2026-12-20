@@ -2045,7 +2045,8 @@ module Ast =
             names.RemoveWhere (Predicate<string> used.Contains) |> ignore
 
     /// <summary>
-    /// The defined variables that the selection set of an operation does not use, following its fragment spreads.
+    /// The defined variables that an operation does not use in its directives and its selection set, following its
+    /// fragment spreads.
     /// </summary>
     /// <remarks>
     /// <para>
@@ -2060,6 +2061,7 @@ module Ast =
     /// </remarks>
     let private getUnusedVariables
         (fragmentUsages : string -> struct (HashSet<string> * ResizeArray<string>) voption)
+        (directives : Directive list)
         (selectionSet : Selection list)
         (variableDefinitions : VariableDefinition list)
         =
@@ -2067,7 +2069,7 @@ module Ast =
         for definition in variableDefinitions do
             unused.Add definition.VariableName |> ignore
         let mutable slots = unused.Count
-        let struct (used, spreads) = getOwnVariableUsages [] selectionSet
+        let struct (used, spreads) = getOwnVariableUsages directives selectionSet
         removeUsed unused used
         let followedFragments = HashSet<string> (StringComparer.Ordinal)
         let pendingFragments = Stack<string> (spreads)
@@ -2110,7 +2112,7 @@ module Ast =
                 // There is nothing to report, so the selections are not walked
                 | [] -> Success
                 | variableDefinitions ->
-                    let unusedVariables = getUnusedVariables fragmentUsages def.SelectionSet variableDefinitions
+                    let unusedVariables = getUnusedVariables fragmentUsages def.Directives def.SelectionSet variableDefinitions
                     variableDefinitions
                     |> ValidationResult.collect (fun varDef ->
                         let isUsed = not (unusedVariables.Contains varDef.VariableName)

@@ -90,3 +90,14 @@ fragment F on Query { b(value: $inFragment) ...F }"""
     actual
     |> errorMessages
     |> equals [ "A variable '$unused' is not used in operation 'Q'. Every variable must be used." ]
+
+[<Fact>]
+let ``Unused variable rule counts the variables of the directives of the operation`` () =
+    // Another rule reports that the schema does not define the directive: this one tells which variables are used
+    let actual =
+        getContext
+            """query Q($direct: Boolean, $nested: Int, $unused: Int) @dir(if: $direct, values: [{ item: [$nested] }]) { a }"""
+        |> validateAllVariablesUsed
+    actual
+    |> errorMessages
+    |> equals [ "A variable '$unused' is not used in operation 'Q'. Every variable must be used." ]
