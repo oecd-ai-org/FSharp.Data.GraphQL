@@ -67,7 +67,7 @@ let ``Validation of many unknown arguments selected by many fragment spreads doe
     errors
     |> List.last
     |> equals "Too many validation errors, error limit reached. Validation aborted."
-    Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
+    Assert.InRange (allocated, 0L, allocationBudget)
 
 [<Fact>]
 let ``Validation of duplicate arguments selected by many fragment spreads stays within the error limit`` () =
@@ -84,7 +84,7 @@ let ``Validation of duplicate arguments selected by many fragment spreads stays 
     errors
     |> List.length
     |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
-    Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
+    Assert.InRange (allocated, 0L, allocationBudget)
 
 [<Fact>]
 let ``Validation reporting fifty thousand errors completes quickly`` () =
