@@ -224,6 +224,18 @@ let private kindName (kind : ExecutionInfoKind) =
     | ResolveLive _ -> nameof ResolveLive
     | ResolveDeferredFragment _ -> nameof ResolveDeferredFragment
 
+/// Whether a field is planned as itself and not wrapped into the kind of a deferred, live or streamed field, which holds the plan
+let private isPlainKind (kind : ExecutionInfoKind) =
+    match kind with
+    | ResolveValue
+    | SelectFields _
+    | ResolveCollection _
+    | ResolveAbstraction _ -> true
+    | ResolveDeferred _
+    | ResolveStreamed _
+    | ResolveLive _
+    | ResolveDeferredFragment _ -> false
+
 let private getSelectionFrag = function
     | SelectFields(fragmentFields) -> fragmentFields
     | kind ->
@@ -412,9 +424,14 @@ and private planSelection (ctx: PlanningContext) (selectionSet: Selection list) 
             match selection with
             | Field field ->
                 let identifier = field.AliasOrName
-                if fields |> List.exists (fun f -> f.Identifier = identifier)
-                then fields
-                else
+                match field, fields |> List.vtryFind (fun f -> f.Identifier = identifier) with
+                // A field selected again under the response name of a planned one gets the selections of both of them, which
+                // validation has checked to be mergeable. The fields wrapped into a deferred, live or streamed kind keep the
+                // selections of the first one
+                | Planned, ValueSome existing when isPlainKind existing.Kind ->
+                    deepMerge fields [ plan ctx (objectInfo ctx parentDef field includer) ]
+                | _, ValueSome _ -> fields
+                | _, ValueNone ->
                     let innerInfo = objectInfo ctx parentDef field includer
                     let executionPlan = plan ctx innerInfo
                     match field with
