@@ -1283,7 +1283,8 @@ module Ast =
                         for struct (field, path) in fieldsOfShape do
                             for selection in field.SelectionSet -> struct (selection, state.PathOf (ValueSome path, selection))
                     }
-                    |> selectionsCanMerge state))
+                    |> selectionsCanMerge state
+                ))
 
     /// Checks the fields of the selections that share a response name with another one
     and private selectionsCanMerge (state : FieldMergingState) (selections : struct (SelectionInfo * ObjectTypePath) seq) =
@@ -1291,7 +1292,8 @@ module Ast =
         |> ValidationResult.collect (fun sameName ->
             match Seq.toArray sameName with
             | [| _ |] -> Success
-            | fields -> fieldsCanMerge state fields)
+            | fields -> fieldsCanMerge state fields
+        )
 
     /// The field selection merging rule, stopping once it has found more than the given number of errors.
     let internal validateFieldSelectionMergingWithin (maxErrors : int) (ctx : ValidationContext) =
@@ -1300,7 +1302,8 @@ module Ast =
         |> ValidationResult.collect (fun def ->
             def.SelectionSet
             |> Seq.map (fun selection -> struct (selection, state.PathOf (ValueNone, selection)))
-            |> selectionsCanMerge state)
+            |> selectionsCanMerge state
+        )
 
     let internal validateFieldSelectionMerging (ctx : ValidationContext) =
         validateFieldSelectionMergingWithin DocumentLimitsDefaults.MaxValidationErrors ctx
@@ -1819,7 +1822,8 @@ module Ast =
                            |> Seq.forall (fun (KeyValue (fieldName, fieldValue)) ->
                                match fieldTypes.TryGetValue fieldName with
                                | true, fieldType -> isCoercible fieldType fieldName fieldValue usages
-                               | false, _ -> false)
+                               | false, _ -> false
+                           )
                     | ValueNone -> false
                 | _ -> false
             | VariableName variableName ->
@@ -1970,7 +1974,8 @@ module Ast =
             |> Seq.forall (fun (KeyValue (variableName, _)) ->
                 match usages.TryGetValue variableName with
                 | true, name -> isCoercible variableName name
-                | false, _ -> true)
+                | false, _ -> true
+            )
         else
             usages |> Seq.forall (fun (KeyValue (variableName, name)) -> isCoercible variableName name)
 
@@ -2101,7 +2106,8 @@ module Ast =
                 match state.TryGetVariableUsages (input.Type, arg.Name, arg.Value) with
                 | ValueSome usages when defaultValuesAreCoercible state variables usages -> Success
                 | _ -> reportDiagnostics arg.Name (state.GetDiagnostics (false, input.Type, arg.Value))
-            | ValueNone -> Success)
+            | ValueNone -> Success
+        )
 
     /// <summary>
     /// The variables of an operation that have a default value, by name, the first definition of a name winning as in the
@@ -2134,7 +2140,8 @@ module Ast =
                             usages.Add used
                         true
                     | ValueNone -> false
-                | ValueNone -> true)
+                | ValueNone -> true
+            )
         if coercible then ValueSome (usages.ToArray ()) else ValueNone
 
     /// <summary>
@@ -2170,7 +2177,8 @@ module Ast =
                 | FragmentDefinitionInfo fdef -> struct (noVariables, fdef.SelectionSet)
             // The variables, and so the outcome of the check, are those of one definition
             selectionSet
-            |> ValidationResult.collect (checkOncePerField (checkField variables)))
+            |> ValidationResult.collect (checkOncePerField (checkField variables))
+        )
 
     let rec private getDistinctDirectiveNamesInSelection (path : FieldPath) (selection : Selection) : (FieldPath * Set<string>) list =
         match selection with
@@ -2465,8 +2473,10 @@ module Ast =
                     | Some value, ValueNone when holdsVariable value ->
                         AstError.AsResult
                             $"The default value of variable '$%s{var.VariableName}' uses a variable. Default values must be constants."
-                    | _ -> Success)
-            | _ -> Success)
+                    | _ -> Success
+                )
+            | _ -> Success
+        )
 
     let private checkVariablesDefinedInDirective (variableDefinitions : Set<string>) (path : FieldPath) (directive : Directive) =
         directive.Arguments
@@ -2555,8 +2565,7 @@ module Ast =
                 addValue argument.Value
         let addDirectives (directives : Directive list) =
             for directive in directives do
-                for argument in directive.Arguments do
-                    pendingValues.Push argument.Value
+                addArguments directive.Arguments
         addDirectives directives
         pendingSelectionSets.Push selectionSet
         while pendingSelectionSets.Count > 0 do
@@ -2566,12 +2575,8 @@ module Ast =
                 | Field field ->
                     addArguments field.Arguments
                     pendingSelectionSets.Push field.SelectionSet
-                | InlineFragment fragment ->
-                    addDirectives fragment.Directives
-                    pendingSelectionSets.Push fragment.SelectionSet
-                | FragmentSpread spread ->
-                    addDirectives spread.Directives
-                    spreads.Add spread.Name
+                | InlineFragment fragment -> pendingSelectionSets.Push fragment.SelectionSet
+                | FragmentSpread spread -> spreads.Add spread.Name
             while pendingValues.Count > 0 do
                 match pendingValues.Pop () with
                 | ObjectValue fields ->
@@ -2659,7 +2664,8 @@ module Ast =
                             AstError.AsResult
                                 $"A variable '$%s{varDef.VariableName}' is not used in operation '%s{operationName}'. Every variable must be used."
                         | ValueNone, _ ->
-                            AstError.AsResult $"A variable '$%s{varDef.VariableName}' is not used in operation. Every variable must be used.")
+                            AstError.AsResult $"A variable '$%s{varDef.VariableName}' is not used in operation. Every variable must be used."
+                    )
             | _ -> Success)
 
     let rec private areTypesCompatible (variableTypeRef : IntrospectionTypeRef) (locationTypeRef : IntrospectionTypeRef) =

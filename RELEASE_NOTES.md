@@ -340,11 +340,16 @@
 * Fixed validation building every error of a rule before applying the error limit: a field with a thousand unknown arguments selected by two thousand fragment spreads allocated 1.9 GB to report 100 errors. A rule now stops collecting errors once it has found more than `DocumentLimitsDefaults.MaxValidationErrors`
 * Fixed validation time growing exponentially with fragments that spread other fragments several times, and factorially with fragments that spread each other in a cycle: a document of 20 such fragments and 821 characters took 31 seconds to validate
 * Fixed validation error accumulation, which was quadratic in the number of errors
+* Fixed the unused variable rule searching the document once for every variable, and walking the values of a fragment again for every operation that spreads it
+* Fixed validation time growing quadratically with the number of operations
+* Fixed the operation name uniqueness rule counting a fragment with the same name as an operation
+* Fixed the variable uniqueness rule accepting several variables of one name with different types or default values, such as `query($a: Int, $a: String)`
 * Fixed the subscription single root field rule ignoring the fields selected before a fragment spread, counting a fragment spread twice when it is spread twice and counting a root field selected more than once under one response name, as in `subscription { ping ping }`, as several root fields
 * Added `AstError.Create`, which creates a validation error
 * **Breaking Change** `Parser.parse` and `Parser.tryParse` now reject a document whose braces, brackets and parentheses, outside of strings and comments, are nested deeper than `DocumentLimitsDefaults.MaxNestingDepth` (128), with a syntax error giving the line and column of the first one too deep. Deeper documents used to overflow the stack, which terminated the process
 * Fixed parsing time growing exponentially with the nesting of list types in variable definitions: a 100-deep `[[…Int…]]` never finished parsing
 * Fixed `Parser.tryParse` throwing `OverflowException`, and so an HTTP server answering with an unhandled exception, for an integer out of the range of 64-bit integers; it is now a syntax error
+* Fixed parsing a float between -1 and 0 as a positive one, such as `-0.5` as `0.5`, and rejecting a float with both a fraction and an exponent, such as `1.5e7`
 * **Breaking Change** `SelectionInfoContext.FragmentDefinitions` was replaced by `Fragments`, the fragment definitions that validation inlines, by name
 * Fixed query planning time growing exponentially with the nesting of fields under an interface or a union, with the number of its possible types as the base. The selection set of a field is now planned once for each type it can return, instead of once for each possible type of every abstract field above it, and the plans of a field selected more than once are merged once, however many possible types share them. The same merge, run when a variable disables `@defer` on fragments that select the same nested fields, is no longer exponential at execution either
 * Fixed query planning time growing quadratically with the number of fields, fragment spreads and deferred fragments of a selection set, and with the number of selections of a field selected many times with different selections
@@ -361,6 +366,3 @@
 * Fixed the field selection merging rule rejecting two fields whose arguments are the same but written in another order, such as `add(x: 1, y: 2)` and `add(y: 2, x: 1)`
 * Fixed the input value rule checking the argument values of a fragment again for every operation that spreads it, searching the variable definitions for every use of a variable, and reporting every invalid value of every such operation: a 380 KB document took more than a minute to validate. A value is now checked once, the variables used in it once per operation, and the rule stops after the number of errors validation reports. A value that can not be coerced is walked once for all the operations that report it, and each of them reads what is wrong with it again with its own path
 * Fixed validation never finishing on a variable whose default value is or holds a variable, such as `query ($a: Int = $a)`, which the input value rule followed forever. Default values must be constants, so a variable in one is now a validation error
-* Fixed the unused variable rule searching the document once for every variable, and walking the values of a fragment again for every operation that spreads it
-* Fixed validation time growing quadratically with the number of operations and of fragment spreads
-* Fixed the operation name uniqueness rule counting a fragment with the same name as an operation

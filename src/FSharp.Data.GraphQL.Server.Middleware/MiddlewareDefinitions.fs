@@ -253,7 +253,8 @@ type internal ObjectListFilterMiddleware<'ObjectType, 'ListType> (reportToMetada
                     && (match arg.TypeDef :> TypeDef with
                         | Nullable (:? InputCustomDefinition<ObjectListFilter>)
                         | :? InputCustomDefinition<ObjectListFilter> -> true
-                        | _ -> false))
+                        | _ -> false)
+                )
             )
         // The filters of the filter argument of a list field
         let fieldFilters (field : ExecutionInfo) =
@@ -267,7 +268,8 @@ type internal ObjectListFilterMiddleware<'ObjectType, 'ListType> (reportToMetada
                     | "filter", inlineConstant ->
                         ObjectListFilterType.CoerceInput inputContext (InlineConstant inlineConstant) ctx.Variables
                         |> Result.map ValueOption.ofObj
-                    | _ -> Ok ValueNone)
+                    | _ -> Ok ValueNone
+                )
                 |> Seq.toList
             filterResults
             |> splitSeqErrorsList

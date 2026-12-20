@@ -1657,7 +1657,8 @@ let ``Query weight: A rejected request reports the sum at the first field where 
     reportedWeight (fun deepestType ->
         Define
             .Field("second", ListOf deepestType, (fun _ _ -> Seq.singleton (obj ())))
-            .WithQueryWeight(0.3))
+            .WithQueryWeight(0.3)
+    )
     |> equals (ValueSome "0.6000000000000001")
 
 /// A selection of a query of the randomized query weight tests: the response name of the field, the field and its selection set

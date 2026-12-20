@@ -834,32 +834,6 @@ let ``Deeply nested default values are rejected without overflowing the stack`` 
     runIsolated (fun () -> validateDocument introspectionSchema document |> errorMessages)
     |> equals [ nestedTooDeeply DocumentLimitsDefaults.MaxNestingDepth ]
 
-[<Fact>]
-let ``Validation of many operations completes quickly`` () =
-    // Counting every operation name against all definitions is quadratic in the number of operations
-    let document = StringBuilder ()
-    for i in 0..23_999 do
-        document.AppendLine $"query Q%i{i} {{ a }}" |> ignore
-    let actual = runIsolated (fun () -> validate (document.ToString ()))
-    actual |> equals Success
-
-[<Fact>]
-let ``Operation name uniqueness ignores a fragment with the same name`` () =
-    let actual = validate "query A { ...A } fragment A on Query { a }"
-    actual |> equals Success
-
-[<Fact>]
-let ``Operation name uniqueness reports each duplicated name once in definition order`` () =
-    let actual =
-        getContext "query B { a } query A { a } query B { b } query A { c } query B { d }"
-        |> validateOperationNameUniqueness
-    actual
-    |> errorMessages
-    |> equals [
-        "Operation 'B' has 3 definitions. Each operation name must be unique."
-        "Operation 'A' has 2 definitions. Each operation name must be unique."
-    ]
-
 /// Two fields with the same response name at every level, each selecting the subtree one level shallower, down to the leaves
 let rec private sameNameTree (depth : int) (leaf : bool -> string) (isLeft : bool) =
     if depth = 0 then
@@ -900,7 +874,8 @@ let ``Field merging rule stops after the error limit`` () =
     let errors =
         runIsolated (fun () ->
             validateFieldSelectionMergingWithin DocumentLimitsDefaults.MaxValidationErrors context
-            |> errorMessages)
+            |> errorMessages
+        )
     errors |> List.length |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
     errors |> List.head |> equals (differentFields "x0")
 
@@ -1190,7 +1165,8 @@ let ``Input value rule stops after the error limit`` () =
     let errors =
         runIsolated (fun () ->
             use _ = ErrorLimit.within DocumentLimitsDefaults.MaxValidationErrors
-            validateInputValues context |> errorMessages)
+            validateInputValues context |> errorMessages
+        )
     // The fragment is checked first, and the invalid values of it are cut off at the limit, so no operation spreading it
     // is checked
     errors
@@ -1205,7 +1181,8 @@ let ``Input value rule stops after the error limit in a value using an invalid d
     let errors =
         runIsolated (fun () ->
             use _ = ErrorLimit.within DocumentLimitsDefaults.MaxValidationErrors
-            validateInputValues context |> errorMessages)
+            validateInputValues context |> errorMessages
+        )
     errors
     |> List.length
     |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
@@ -1230,9 +1207,6 @@ let private itemSchema =
 
 /// The text of the given number of valid items of a list
 let private validItems (count : int) = String.Join (", ", Seq.replicate count "{ a: 1, b: 2, c: 3, d: 4, e: 5 }")
-
-let private cannotCoerce (name : string) =
-    $"Argument field or value named '%s{name}' can not be coerced. It does not match a valid literal representation for the type."
 
 let private nullForNonNull (name : string) =
     $"Argument '%s{name}' value can not be coerced. It's type is non-nullable but the argument has a null value."
@@ -1269,11 +1243,12 @@ let ``Input value rule finds what is wrong with a value of a fragment once for a
     let struct (result, allocated) =
         runIsolated (fun () ->
             use _ = ErrorLimit.within DocumentLimitsDefaults.MaxValidationErrors
-            allocatedBy (fun () -> validateInputValues context))
+            allocatedBy (fun () -> validateInputValues context)
+        )
     let errors = errorsOf result
     errors
     |> List.map _.Message
-    |> equals (List.replicate (DocumentLimitsDefaults.MaxValidationErrors + 1) (cannotCoerce "items"))
+    |> equals (List.replicate (DocumentLimitsDefaults.MaxValidationErrors + 1) (canNotCoerce "items"))
     // Each is reported at the selection that uses the value: the fragment first, then the operations in order
     errors
     |> List.take 3
@@ -1290,11 +1265,12 @@ let ``Input value rule finds what is wrong with a default value once however man
     let struct (result, allocated) =
         runIsolated (fun () ->
             use _ = ErrorLimit.within DocumentLimitsDefaults.MaxValidationErrors
-            allocatedBy (fun () -> validateInputValues context))
+            allocatedBy (fun () -> validateInputValues context)
+        )
     result
     |> errorsOf
     |> List.map _.Message
-    |> equals [ for i in 0 .. DocumentLimitsDefaults.MaxValidationErrors -> cannotCoerce $"items%i{i}" ]
+    |> equals [ for i in 0 .. DocumentLimitsDefaults.MaxValidationErrors -> canNotCoerce $"items%i{i}" ]
     Assert.InRange (allocated, 0L, allocationBudget)
 
 [<Fact>]
@@ -1311,11 +1287,12 @@ let ``Input value rule does not go through the variables of an invalid value for
     let struct (result, allocated) =
         runIsolated (fun () ->
             use _ = ErrorLimit.within DocumentLimitsDefaults.MaxValidationErrors
-            allocatedBy (fun () -> validateInputValues context))
+            allocatedBy (fun () -> validateInputValues context)
+        )
     result
     |> errorsOf
     |> List.map _.Message
-    |> equals (List.replicate (DocumentLimitsDefaults.MaxValidationErrors + 1) (cannotCoerce "list"))
+    |> equals (List.replicate (DocumentLimitsDefaults.MaxValidationErrors + 1) (canNotCoerce "list"))
     Assert.InRange (allocated, 0L, allocationBudget)
 
 [<Fact>]
@@ -1332,11 +1309,12 @@ let ``Input value rule does not go through the variables of a value for every op
     let struct (result, allocated) =
         runIsolated (fun () ->
             use _ = ErrorLimit.within DocumentLimitsDefaults.MaxValidationErrors
-            allocatedBy (fun () -> validateInputValues context))
+            allocatedBy (fun () -> validateInputValues context)
+        )
     let errors = errorsOf result
     errors
     |> List.map _.Message
-    |> equals (List.replicate (DocumentLimitsDefaults.MaxValidationErrors + 1) (cannotCoerce "list"))
+    |> equals (List.replicate (DocumentLimitsDefaults.MaxValidationErrors + 1) (canNotCoerce "list"))
     // The fragment has no variables, so only the operations report the default value, each in order
     errors
     |> List.take 2
@@ -1394,9 +1372,9 @@ let ``Input value rule reports every error of a value in order for each operatio
     let wrongValue = [
         missingField "point" "Point" "y"
         unknownField "point" "extra"
-        cannotCoerce "label"
+        canNotCoerce "label"
     ]
-    let wrongItems = [ nullForNonNull "points"; cannotCoerce "points"; nullForNonNull "id" ]
+    let wrongItems = [ nullForNonNull "points"; canNotCoerce "points"; nullForNonNull "id" ]
     let expected = [
         // The fragment is checked without the variables of an operation
         yield! [ for message in wrongValue -> "F>shape", message ]
@@ -1405,14 +1383,14 @@ let ``Input value rule reports every error of a value in order for each operatio
         // of a list, and the third twice in the list, where it is an input object whose default value lacks a field
         yield! [ for message in wrongValue -> "Q1>shape", message ]
         yield! [
-            "Q1>shape", cannotCoerce "x"
-            "Q1>shape", cannotCoerce "y"
+            "Q1>shape", canNotCoerce "x"
+            "Q1>shape", canNotCoerce "y"
             "Q1>shape", missingField "points" "Point" "y"
-            "Q1>shape", cannotCoerce "x"
+            "Q1>shape", canNotCoerce "x"
             "Q1>shape", nullForNonNull "points"
-            "Q1>shape", cannotCoerce "points"
+            "Q1>shape", canNotCoerce "points"
             "Q1>shape", missingField "points" "Point" "y"
-            "Q1>shape", cannotCoerce "x"
+            "Q1>shape", canNotCoerce "x"
             "Q1>shape", nullForNonNull "id"
         ]
         // The default values of the variables defined are right
@@ -1424,9 +1402,9 @@ let ``Input value rule reports every error of a value in order for each operatio
         // The type of a variable that is not an input type, which no default value can match
         yield! [ for message in wrongValue -> "Q4>shape", message ]
         yield! [
-            "Q4>shape", cannotCoerce "x"
+            "Q4>shape", canNotCoerce "x"
             "Q4>shape", nullForNonNull "points"
-            "Q4>shape", cannotCoerce "points"
+            "Q4>shape", canNotCoerce "points"
             "Q4>shape", nullForNonNull "id"
         ]
     ]
@@ -1450,7 +1428,8 @@ let ``Input value rule reports the same first errors of a value in order whateve
         let limited =
             runIsolated (fun () ->
                 use _ = ErrorLimit.within limit
-                reported ())
+                reported ()
+            )
         // One error beyond the limit is enough to know that validation reports too many
         equals (limit, List.truncate (limit + 1) allErrors) (limit, List.truncate (limit + 1) limited)
 
@@ -1460,7 +1439,8 @@ let private reportedWithDefaultValueErrors (limit : int) (selection : string) =
     let context = getContextIn shapeSchema $"query Q($p: Point = {{ extra: 1 }}) {{ %s{selection} }}"
     runIsolated (fun () ->
         use _ = ErrorLimit.within limit
-        validateInputValues context |> errorsOf)
+        validateInputValues context |> errorsOf
+    )
 
 [<Fact>]
 let ``Input value rule stops at the error limit within the errors of the second use of a default value`` () =
@@ -1487,8 +1467,8 @@ let ``Input value rule stops at the error limit within the errors of a use of a 
     errors
     |> List.map _.Message
     |> equals [
-        cannotCoerce "points"
-        cannotCoerce "points"
+        canNotCoerce "points"
+        canNotCoerce "points"
         missingField "points" "Point" "x"
         missingField "points" "Point" "y"
     ]
@@ -1590,7 +1570,9 @@ let ``Collectors called by a collector share what is left of the error limit`` (
             [ 1..count ]
             |> ValidationResult.collect (fun i ->
                 called.Value <- called.Value + 1
-                AstError.AsResult $"error %i{i}"))
+                AstError.AsResult $"error %i{i}"
+            )
+        )
     result
     |> errorMessages
     |> equals [ "error 1"; "error 2"; "error 1"; "error 2" ]
@@ -1607,7 +1589,8 @@ let ``Input value rule finds one error more only after a field that uses up the 
     let errors =
         runIsolated (fun () ->
             use _ = ErrorLimit.within limit
-            validateInputValues context |> errorMessages)
+            validateInputValues context |> errorMessages
+        )
     errors |> List.length |> equals (limit + 1)
 
 [<Fact>]

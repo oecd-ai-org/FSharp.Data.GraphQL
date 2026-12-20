@@ -296,13 +296,15 @@ type internal PlanMerger () =
                         kinds.Tail
                         |> List.map (function
                             | ResolveCollection item -> item
-                            | other -> cannotMerge other)
+                            | other -> cannotMerge other
+                        )
                     ResolveCollection (this.MergeFields (firstItem, laterItems))
                 | SelectFields _ ->
                     kinds
                     |> List.map (function
                         | SelectFields fields -> fields
-                        | other -> cannotMerge other)
+                        | other -> cannotMerge other
+                    )
                     |> this.MergeLists
                     |> SelectFields
                 | ResolveAbstraction _ ->
@@ -310,7 +312,8 @@ type internal PlanMerger () =
                         kinds
                         |> List.map (function
                             | ResolveAbstraction typeFields -> typeFields
-                            | other -> cannotMerge other)
+                            | other -> cannotMerge other
+                        )
                     // Each plan is read once and its fields are collected by type, in the order of the plans: looking every
                     // type up in every plan again takes time proportional to the number of plans times the number of types
                     let listsByType = Dictionary<string, ResizeArray<ExecutionInfo list>> (StringComparer.Ordinal)
@@ -423,7 +426,8 @@ let rec private withEntriesOf (field : ExecutionInfo) (fields : ExecutionInfo li
                 Include = entry.Include
                 Kind = ResolveDeferredFragment (label, fragmentId, enabled, withEntriesOf field fragmentFields)
           }
-        | _ -> entry)
+        | _ -> entry
+    )
 
 /// The plan with the deferred fragment entries of its selection set copying the field, which reuses a plan made for another field
 let private withDeferredFragmentsOf (field : ExecutionInfo) (kind : ExecutionInfoKind) =

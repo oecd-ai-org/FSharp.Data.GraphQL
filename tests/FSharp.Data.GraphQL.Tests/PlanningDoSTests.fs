@@ -34,7 +34,8 @@ let private implementation (nodeType : InterfaceDef<Node>) (childType : OutputDe
             (fun value ->
                 match value with
                 | :? Node as node -> String.Equals (node.Type, name, StringComparison.Ordinal)
-                | _ -> false),
+                | _ -> false
+            ),
         interfaces = [ nodeType ],
         fields = [
             Define.Field ("id", StringType, (fun _ node -> node.Id))
@@ -118,7 +119,8 @@ let private planWithoutValidation (schema : #ISchema) (document : string) =
         ast.Definitions
         |> List.pick (function
             | OperationDefinition operation -> Some operation
-            | _ -> None)
+            | _ -> None
+        )
     let context : PlanningContext = {
         Schema = schema :> ISchema
         RootDef = schema.Query
@@ -132,7 +134,8 @@ let private planWithoutValidation (schema : #ISchema) (document : string) =
 let private executeIsolated (executor : Executor<obj>) (plan : ExecutionPlan) (variables : ImmutableDictionary<string, JsonElement>) =
     runOnSmallStack timeout (fun () ->
         executor.AsyncExecute (plan, getMockInputContext, variables = variables)
-        |> sync)
+        |> sync
+    )
 
 /// The field nested to the depth, with the selection at the bottom
 let private nestedAround (depth : int) (field : string) (bottom : string) =
@@ -423,7 +426,8 @@ let ``Inlining a selection set on several threads at once merges it once`` () =
                     Thread(
                         (fun () ->
                             start.Wait ()
-                            results[index] <- cache.GetOrInline (fields, mergeSlowly)),
+                            results[index] <- cache.GetOrInline (fields, mergeSlowly)
+                        ),
                         IsBackground = true
                     )
                 thread.Start ()
