@@ -93,6 +93,97 @@ let inline tryConvertAst schema ast =
 
     convert true schema ast
 
+/// <summary>
+/// Recognizes an input object that coercion fills field by field, and returns the function that creates
+/// its instance from the coerced fields.
+/// <para>
+/// An input object of type <see cref="T:System.Object"/> or <see cref="T:System.Collections.Generic.IReadOnlyDictionary`2"/>
+/// becomes an <see cref="T:System.Collections.Immutable.ImmutableDictionary`2"/>.
+/// </para>
+/// <para>
+/// A type that implements <see cref="T:System.Collections.Generic.IDictionary`2"/>, such as
+/// <see cref="T:System.Dynamic.ExpandoObject"/>, is filled by field name only when no constructor with parameters
+/// matches the GraphQL fields. A record or a class with such a constructor is still created through it.
+/// </para>
+/// </summary>
+[<return : Struct>]
+let private (|DictionaryInputObject|_|) (objDef : InputObjectDef) : (KeyValuePair<string, obj> seq -> obj) voption =
+    let objType = objDef.Type
+    if
+        Type.op_Equality (objType, typeof<obj>)
+        || Type.op_Equality (objType, typeof<IReadOnlyDictionary<string, obj>>)
+    then
+        ValueSome (fun fields ->
+            ImmutableDictionary.CreateRange (StringComparer.Ordinal, fields)
+            |> box
+        )
+    elif
+        typeof<IDictionary<string, obj>>.IsAssignableFrom objType
+        && not objType.IsAbstract
+    then
+        let ctor = ReflectionHelper.matchConstructor objType (objDef.Fields |> Array.map _.Name)
+        if ctor.GetParameters().Length = 0 then
+            ValueSome (fun fields ->
+                let instance = ctor.Invoke [||] :?> IDictionary<string, obj>
+                for KeyValue (name, value) in fields do
+                    instance[name] <- value
+                box instance
+            )
+        else
+            ValueNone
+    else
+        ValueNone
+
+let private attachErrorExtensionsIfScalar inputSource path objDef (fieldDef : InputFieldDef) result =
+
+    let mapFieldError err : IGQLError = {
+        InputSource = inputSource
+        InnerError = err
+        ErrorKind = InputCoercion
+        Path = (box fieldDef.Name) :: path
+        FieldErrorDetails = ValueSome { ObjectDef = objDef; FieldDef = ValueSome fieldDef }
+    }
+
+    match fieldDef.TypeDef with
+    | :? ScalarDef ->
+        result
+        |> Result.mapError (fun errs -> errs |> List.map mapFieldError)
+    | _ -> result
+
+let private mapInputObjectError inputSource inputObjectPath objectType (err : IGQLError) : IGQLError = {
+    InputSource = inputSource
+    InnerError = err
+    ErrorKind = InputObjectValidation
+    Path = inputObjectPath
+    FieldErrorDetails = ValueSome { ObjectDef = objectType; FieldDef = ValueNone }
+}
+
+/// <summary>
+/// Creates the instance of a dictionary input object from its coerced fields, and runs the validator of the
+/// input object on it.
+/// <para>
+/// As in a typed input object, each value has the .NET type of its field definition, so a nullable field holds
+/// an option. A field missing from the input has no entry.
+/// </para>
+/// </summary>
+let private createDictionaryInputObject
+    (createInstance : KeyValuePair<string, obj> seq -> obj)
+    (objDef : InputObjectDef)
+    inputSource
+    inputObjectPath
+    originalInputDef
+    (fields : struct (InputFieldDef * obj) seq)
+    = result {
+    let instance =
+        fields
+        |> Seq.map (fun struct (field, value) -> KeyValuePair (field.Name, normalizeOptional field.TypeDef.Type value))
+        |> createInstance
+    do!
+        objDef.Validator instance
+        |> ValidationResult.mapErrors (mapInputObjectError inputSource inputObjectPath originalInputDef)
+    return instance
+}
+
 let rec internal compileByType
     (inputObjectPath : FieldPath)
     (inputSource : InputSource)
@@ -103,6 +194,37 @@ let rec internal compileByType
 
     | Scalar scalarDef -> variableOrElse (InlineConstant >> scalarDef.CoerceInput)
     | InputCustom customDef -> fun inputContext value variables -> customDef.CoerceInput inputContext (InlineConstant value) variables
+    | InputObject (DictionaryInputObject createInstance & objDef) ->
+        let createInstance =
+            createDictionaryInputObject createInstance objDef inputSource inputObjectPath originalInputDef
+
+        fun getInputContext value variables ->
+            match value with
+            | ObjectValue props -> result {
+                let! fields =
+                    objDef.Fields
+                    |> Seq.vchoose (fun field ->
+                        match Map.tryFind field.Name props with
+                        | Some prop ->
+                            field.ExecuteInput getInputContext prop variables
+                            |> attachErrorExtensionsIfScalar inputSource inputObjectPath originalInputDef field
+                            |> Result.map (fun value -> struct (field, value))
+                            |> ValueSome
+                        | None ->
+                            field.DefaultValue
+                            |> ValueOption.map (fun defaultValue -> Ok (struct (field, defaultValue)))
+                    )
+                    |> Seq.toList
+                    |> splitSeqErrorsList
+                return! createInstance fields
+              }
+            // Variable coercion has already created the instance from the coerced fields of the variable
+            | VariableName variableName ->
+                match variables.TryGetValue variableName with
+                | true, found -> Ok found
+                | false, _ -> Ok null
+            | _ -> Ok null
+
     | InputObject objDef ->
         let objType = objDef.Type
         let ctor = ReflectionHelper.matchConstructor objType (objDef.Fields |> Array.map _.Name)
@@ -195,30 +317,6 @@ let rec internal compileByType
             | _ -> raise (AggregateException ($"Invalid input object '%O{objType}'", exceptions))
 
             allParameters
-
-        let attachErrorExtensionsIfScalar inputSource path objDef (fieldDef : InputFieldDef) result =
-
-            let mapFieldError err : IGQLError = {
-                InputSource = inputSource
-                InnerError = err
-                ErrorKind = InputCoercion
-                Path = (box fieldDef.Name) :: path
-                FieldErrorDetails = ValueSome { ObjectDef = objDef; FieldDef = ValueSome fieldDef }
-            }
-
-            match fieldDef.TypeDef with
-            | :? ScalarDef ->
-                result
-                |> Result.mapError (fun errs -> errs |> List.map mapFieldError)
-            | _ -> result
-
-        let mapInputObjectError inputSource inputObjectPath objectType (err : IGQLError) : IGQLError = {
-            InputSource = inputSource
-            InnerError = err
-            ErrorKind = InputObjectValidation
-            Path = inputObjectPath
-            FieldErrorDetails = ValueSome { ObjectDef = objectType; FieldDef = ValueNone }
-        }
 
         fun getInputContext value variables ->
 #if DEBUG
@@ -626,6 +724,10 @@ let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext 
     | _ -> failwith $"Variable '$%s{ctx.VarDef.Name}': Only Scalars, Nullables, Lists, and InputObjects are valid type definitions."
 
 and private coerceVariableInputObject (ctx : CoerceVariableInputContext, getInputContext : InputExecutionContextProvider) =
+    let createDictionary =
+        match ctx.ObjectDef with
+        | DictionaryInputObject createInstance -> ValueSome createInstance
+        | _ -> ValueNone
     match ctx.Input.ValueKind with
     | JsonValueKind.Object -> result {
         let mappedResult =
@@ -654,19 +756,37 @@ and private coerceVariableInputObject (ctx : CoerceVariableInputContext, getInpu
                 | false, _ when field.IsSkippable -> ValueNone
                 | false, _ ->
                     match field.DefaultValue with
-                    | ValueSome value -> KeyValuePair (field.Name, Ok value)
-                    | ValueNone -> coerce (JsonDocument.Parse("null").RootElement)
-                    |> ValueSome)
+                    | ValueSome value -> ValueSome (KeyValuePair (field.Name, Ok value))
+                    // A dictionary input object has no entry for a missing nullable field
+                    | ValueNone when createDictionary.IsSome && (field.TypeDef :? NullableDef) -> ValueNone
+                    | ValueNone -> ValueSome (coerce (JsonDocument.Parse("null").RootElement))
+            )
             |> ImmutableDictionary.CreateRange
 
         let! mapped = mappedResult |> splitObjectErrorsList
-        // TODO: Improve without creating a dictionary
-        // This also causes incorrect error messages and extensions to be generated
-        let variables =
-            seq { KeyValuePair (ctx.VarDef.Name, mapped :> obj) }
-            |> ImmutableDictionary.CreateRange
+        match createDictionary with
+        | ValueSome createInstance ->
+            return!
+                ctx.ObjectDef.Fields
+                |> Seq.vchoose (fun field ->
+                    match mapped.TryGetValue field.Name with
+                    | true, value -> ValueSome (struct (field, value))
+                    | false, _ -> ValueNone
+                )
+                |> createDictionaryInputObject
+                    createInstance
+                    ctx.ObjectDef
+                    (InputSource.Variable ctx.VarDef)
+                    ctx.InputObjectPath
+                    ctx.OriginalObjectDef
+        | ValueNone ->
+            // TODO: Improve without creating a dictionary
+            // This also causes incorrect error messages and extensions to be generated
+            let variables =
+                seq { KeyValuePair (ctx.VarDef.Name, mapped :> obj) }
+                |> ImmutableDictionary.CreateRange
 
-        return! ctx.ObjectDef.ExecuteInput getInputContext (VariableName ctx.VarDef.Name) variables
+            return! ctx.ObjectDef.ExecuteInput getInputContext (VariableName ctx.VarDef.Name) variables
       }
     | JsonValueKind.Null -> Ok null
     | valueKind ->
