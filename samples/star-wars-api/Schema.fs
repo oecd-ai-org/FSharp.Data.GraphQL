@@ -1,5 +1,7 @@
 namespace FSharp.Data.GraphQL.Samples.StarWarsApi
 
+open System.Collections.Generic
+open System.Dynamic
 open System.Linq
 open System.Text.Json.Serialization
 open System.Threading.Tasks
@@ -305,6 +307,55 @@ module Schema =
             ]
         )
 
+    // The filter input objects below are untyped: the executor coerces each of them, nested ones included,
+    // into an ExpandoObject, and the resolver reads the fields by name. For example:
+    // { planets(where: { isMoon: false, satelitesCount: { min: 1 } }) { name } }
+
+    let IntRangeType =
+        Define.InputObject<ExpandoObject>(
+            name = "IntRange",
+            description = "An inclusive range of integers. Either bound can be left out.",
+            fields = [ Define.Input ("min", Nullable IntType); Define.Input ("max", Nullable IntType) ]
+        )
+
+    let PlanetFilterType =
+        Define.InputObject<ExpandoObject>(
+            name = "PlanetFilter",
+            description = "A filter of planets. A field left out of the filter matches every planet.",
+            fields = [
+                Define.Input ("isMoon", Nullable BooleanType)
+                Define.Input ("satelitesCount", Nullable IntRangeType)
+            ]
+        )
+
+    /// Reads a field of an untyped input object. A nullable field holds an option,
+    /// and a field left out of the query has no entry.
+    let tryGetInputField<'Value> (name : string) (input : IDictionary<string, obj>) : 'Value voption =
+        match input.TryGetValue name with
+        | true, (:? ('Value option) as value) when value.IsSome -> ValueSome value.Value
+        | _ -> ValueNone
+
+    let matchesPlanetFilter (filter : IDictionary<string, obj>) (planet : Planet) =
+        let matchesIsMoon =
+            match filter |> tryGetInputField<bool> "isMoon" with
+            | ValueSome isMoon -> planet.IsMoon = Some isMoon
+            | ValueNone -> true
+        let matchesSatelitesCount =
+            match filter |> tryGetInputField<ExpandoObject> "satelitesCount" with
+            | ValueSome range ->
+                let range = range :> IDictionary<string, obj>
+                let isAboveMin =
+                    match range |> tryGetInputField<int> "min" with
+                    | ValueSome min -> planet.SatelitesCount >= min
+                    | ValueNone -> true
+                let isBelowMax =
+                    match range |> tryGetInputField<int> "max" with
+                    | ValueSome max -> planet.SatelitesCount <= max
+                    | ValueNone -> true
+                isAboveMin && isBelowMax
+            | ValueNone -> true
+        matchesIsMoon && matchesSatelitesCount
+
     let Query =
         let inputs = [ Define.Input ("id", StringType) ]
         Define.Object<Root> (
@@ -313,6 +364,16 @@ module Schema =
                 Define.Field ("hero", Nullable HumanType, "Gets human hero", inputs, fun ctx _ -> getHuman (ctx.Arg ("id")))
                 Define.Field ("droid", Nullable DroidType, "Gets droid", inputs, (fun ctx _ -> getDroid (ctx.Arg ("id"))))
                 Define.Field ("planet", Nullable PlanetType, "Gets planet", inputs, fun ctx _ -> getPlanet (ctx.Arg ("id")))
+                Define.Field (
+                    "planets",
+                    ListOf PlanetType,
+                    "Gets the planets that match a filter",
+                    [ Define.Input ("where", Nullable PlanetFilterType) ],
+                    fun ctx _ ->
+                        match ctx.TryArg<obj> "where" with
+                        | ValueSome (:? IDictionary<string, obj> as filter) -> planets |> List.filter (matchesPlanetFilter filter)
+                        | _ -> planets
+                )
                 // Define discriminator expression for filtering
                 let typeFilterOptions =
                     let getUnionCaseName (c : Character) =
